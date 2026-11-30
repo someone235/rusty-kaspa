@@ -152,30 +152,30 @@ impl TaskQueue {
     }
 }
 
-struct BlockTaskGroup {
+struct BlockTaskGroup<T> {
     // Queue of tasks within this group (where all belong to the same hash)
     tasks: TaskQueue,
 
-    // A list of block hashes depending on the completion of this task group
-    dependent_tasks: Vec<TaskId>,
+    // Dependent tasks retain any work prepared before their parents finished.
+    dependent_tasks: Vec<(TaskId, T)>,
 }
 
-impl BlockTaskGroup {
+impl<T> BlockTaskGroup<T> {
     fn new(task: BlockTaskInternal) -> Self {
         Self { tasks: TaskQueue::new(task), dependent_tasks: Vec::new() }
     }
 }
 
 /// A concurrent data structure for managing block processing tasks and their DAG dependencies
-pub(crate) struct BlockTaskDependencyManager {
+pub(crate) struct BlockTaskDependencyManager<T = ()> {
     /// Holds pending block hashes and their corresponding tasks
-    pending: Mutex<HashMap<Hash, BlockTaskGroup>>,
+    pending: Mutex<HashMap<Hash, BlockTaskGroup<T>>>,
 
     // Used to signal that workers are idle
     idle_signal: Condvar,
 }
 
-impl BlockTaskDependencyManager {
+impl<T: Default> BlockTaskDependencyManager<T> {
     pub fn new() -> Self {
         Self { pending: Mutex::new(HashMap::new()), idle_signal: Condvar::new() }
     }
@@ -215,7 +215,7 @@ impl BlockTaskDependencyManager {
     /// previously registered through `self.register`. If any of the direct parents `parent` of
     /// this task id are in `pending` state, the task is queued as a dependency to the `parent` task
     /// and wil be re-evaluated once that task completes -- in which case the function will return `None`.
-    pub fn try_begin(&self, task_id: TaskId) -> Option<BlockTask> {
+    pub fn try_begin(&self, task_id: TaskId, prepared: T) -> Option<(BlockTask, T)> {
         // Lock the pending map. The contention around the lock is
         // expected to be negligible in task processing time
         let mut pending = self.pending.lock();
@@ -224,19 +224,19 @@ impl BlockTaskDependencyManager {
         let header = internal_task.task.as_ref().expect("task is expected to not be taken").block().header.clone();
         for parent in header.direct_parents().iter() {
             if let Some(parent_task) = pending.get_mut(parent) {
-                parent_task.dependent_tasks.push(task_id);
+                parent_task.dependent_tasks.push((task_id, prepared));
                 return None; // The block will be reprocessed once the pending parent completes processing
             }
         }
         // Re-access and take the inner task (now with mutable access)
-        Some(pending.get_mut(&task_id).unwrap().tasks.front_mut().unwrap().task.take().unwrap())
+        Some((pending.get_mut(&task_id).unwrap().tasks.front_mut().unwrap().task.take().unwrap(), prepared))
     }
 
     /// Report the completion of a processing task. Signals idleness if pending task list is emptied.
     /// The function passes the `task` and the `result_transmitter` to the
     /// provided `callback` function (note that `callback` is called under the internal lock),
     /// and returns a list of `dependent_tasks` which should be requeued to workers.
-    pub fn end<F>(&self, task: BlockTask, callback: F) -> Vec<TaskId>
+    pub fn end<F>(&self, task: BlockTask, callback: F) -> Vec<(TaskId, T)>
     where
         F: Fn(BlockTask, BlockResultSender, BlockResultSender),
     {
@@ -249,7 +249,7 @@ impl BlockTaskDependencyManager {
 
         // If this task group is not empty, we return the same hash in order for the next task in
         // the group to be queued, otherwise we return the dependent tasks
-        let next_tasks = if entry.get().tasks.is_empty() { entry.remove().dependent_tasks } else { vec![task_id] };
+        let next_tasks = if entry.get().tasks.is_empty() { entry.remove().dependent_tasks } else { vec![(task_id, T::default())] };
 
         // We expect the inner task to be taken by `try_begin`
         assert!(internal_task.task.is_none());
@@ -270,5 +270,47 @@ impl BlockTaskDependencyManager {
         if !pending.is_empty() {
             self.idle_signal.wait(&mut pending);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_work_follows_only_its_task_across_dependencies() {
+        let manager = BlockTaskDependencyManager::<Option<u8>>::new();
+        let first_parent = Hash::from_u64_word(1);
+        let second_parent = Hash::from_u64_word(2);
+        let child = Hash::from_u64_word(3);
+        let parents = vec![first_parent, second_parent];
+        let register = |hash, parents| {
+            let task = BlockTask::Ordinary { block: Block::from_precomputed_hash(hash, parents) };
+            manager.register(task, oneshot::channel().0, oneshot::channel().0)
+        };
+        assert_eq!(register(first_parent, vec![]), Some(first_parent));
+        assert_eq!(register(second_parent, vec![]), Some(second_parent));
+        assert_eq!(register(child, parents.clone()), Some(child));
+        assert_eq!(register(child, parents), None);
+
+        let prepared = Some(37);
+        assert!(manager.try_begin(child, prepared).is_none());
+
+        let (first, _) = manager.try_begin(first_parent, None).unwrap();
+        let ready = manager.end(first, |_, _, _| {});
+        assert_eq!(ready, vec![(child, prepared)]);
+        assert!(manager.try_begin(ready[0].0, ready[0].1).is_none());
+
+        let (second, _) = manager.try_begin(second_parent, None).unwrap();
+        let ready = manager.end(second, |_, _, _| {});
+        assert_eq!(ready, vec![(child, prepared)]);
+        let (original, received) = manager.try_begin(ready[0].0, ready[0].1).unwrap();
+        assert_eq!(received, prepared);
+
+        let ready = manager.end(original, |_, _, _| {});
+        assert_eq!(ready, vec![(child, None)]);
+        let (duplicate, received) = manager.try_begin(ready[0].0, ready[0].1).unwrap();
+        assert_eq!(received, None);
+        assert!(manager.end(duplicate, |_, _, _| {}).is_empty());
     }
 }

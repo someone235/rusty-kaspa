@@ -426,7 +426,7 @@ async fn block_window_test() {
 #[tokio::test]
 async fn header_in_isolation_validation_test() {
     init_allocator_with_default_settings();
-    let config = ConfigBuilder::new(MAINNET_PARAMS).edit_consensus_params(|p| p.skip_proof_of_work = true).build();
+    let config = ConfigBuilder::new(MAINNET_PARAMS).build();
     let consensus = TestConsensus::new(&config);
     let wait_handles = consensus.init();
     let block = consensus.build_header_only_block_with_parents(1.into(), vec![config.genesis.hash]);
@@ -492,6 +492,11 @@ async fn header_in_isolation_validation_test() {
             }
         }
     }
+
+    let mut invalid_pow = block;
+    invalid_pow.header.bits = 0;
+    invalid_pow.header.finalize();
+    assert_match!(consensus.validate_and_insert_block(invalid_pow.to_immutable()).block_task.await, Err(RuleError::InvalidPoW));
 
     consensus.shutdown(wait_handles);
 }

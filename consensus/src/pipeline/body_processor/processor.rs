@@ -155,7 +155,7 @@ impl BlockBodyProcessor {
     }
 
     fn queue_block(self: &Arc<BlockBodyProcessor>, task_id: TaskId) {
-        if let Some(task) = self.task_manager.try_begin(task_id) {
+        if let Some((task, ())) = self.task_manager.try_begin(task_id, ()) {
             let res = self.process_body(task.block(), task.is_trusted());
 
             let dependent_tasks = self.task_manager.end(task, |task, block_result_transmitter, virtual_state_result_transmitter| {
@@ -168,7 +168,7 @@ impl BlockBodyProcessor {
                 }
             });
 
-            for dep in dependent_tasks {
+            for (dep, ()) in dependent_tasks {
                 let processor = self.clone();
                 self.thread_pool.spawn(move || processor.queue_block(dep));
             }

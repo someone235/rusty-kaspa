@@ -2,7 +2,6 @@ use super::*;
 use crate::errors::{BlockProcessResult, RuleError};
 use crate::model::services::reachability::ReachabilityService;
 use crate::model::stores::statuses::StatusesStoreReader;
-use kaspa_consensus_core::BlockLevel;
 use kaspa_consensus_core::blockhash::BlockHashExtensions;
 use kaspa_consensus_core::blockstatus::BlockStatus::StatusInvalid;
 use kaspa_consensus_core::header::Header;
@@ -11,14 +10,11 @@ use kaspa_database::prelude::StoreResultExt;
 use kaspa_pow::calc_level_from_pow;
 
 impl HeaderProcessor {
-    /// Validates the header in isolation including pow check against header declared bits.
-    /// Returns the block level as computed from pow state or a rule error if such was encountered
-    pub(super) fn validate_header_in_isolation(&self, header: &Header) -> BlockProcessResult<BlockLevel> {
+    pub(super) fn check_header_structure_and_time(&self, header: &Header) -> BlockProcessResult<()> {
         self.check_header_version(header)?;
         self.check_block_timestamp_in_isolation(header)?;
         self.check_parents_limit(header)?;
-        Self::check_parents_not_origin(header)?;
-        self.check_pow_and_calc_block_level(header)
+        Self::check_parents_not_origin(header)
     }
 
     pub(super) fn validate_parent_relations(&self, header: &Header) -> BlockProcessResult<()> {
@@ -99,9 +95,9 @@ impl HeaderProcessor {
         Ok(())
     }
 
-    fn check_pow_and_calc_block_level(&self, header: &Header) -> BlockProcessResult<BlockLevel> {
+    pub(super) fn calculate_pow(&self, header: &Header) -> HeaderPow {
         let state = kaspa_pow::State::new(header);
-        let (passed, pow) = state.check_pow(header.nonce);
-        if passed || self.skip_proof_of_work { Ok(calc_level_from_pow(pow, self.max_block_level)) } else { Err(RuleError::InvalidPoW) }
+        let (meets_target, pow) = state.check_pow(header.nonce);
+        HeaderPow { block_level: calc_level_from_pow(pow, self.max_block_level), meets_target }
     }
 }

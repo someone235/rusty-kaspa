@@ -46,6 +46,7 @@ use rocksdb::WriteBatch;
 use std::sync::{Arc, atomic::Ordering};
 
 use super::super::ProcessingCounters;
+use super::HeaderPow;
 
 pub struct HeaderProcessingContext {
     pub hash: Hash,
@@ -140,7 +141,7 @@ pub struct HeaderProcessor {
     pruning_lock: SessionLock,
 
     // Dependency manager
-    task_manager: BlockTaskDependencyManager,
+    task_manager: BlockTaskDependencyManager<Option<HeaderPow>>,
 
     // Counters
     counters: Arc<ProcessingCounters>,
@@ -206,11 +207,15 @@ impl HeaderProcessor {
                     break;
                 }
                 BlockProcessingMessage::Process(task, block_result_transmitter, virtual_state_result_transmitter) => {
+                    let header = (task.is_ordinary() && task.block().is_header_only()).then(|| task.block().header.clone());
                     if let Some(task_id) = self.task_manager.register(task, block_result_transmitter, virtual_state_result_transmitter)
                     {
                         let processor = self.clone();
                         self.thread_pool.spawn(move || {
-                            processor.queue_block(task_id);
+                            // PoW depends only on the header. Prepare it concurrently for a stream
+                            // of headers whose contextual validation must wait for their parents.
+                            let pow = header.and_then(|header| processor.prepare_header_pow(&header));
+                            processor.queue_block(task_id, pow);
                         });
                     }
                 }
@@ -224,9 +229,18 @@ impl HeaderProcessor {
         self.body_sender.send(BlockProcessingMessage::Exit).unwrap();
     }
 
-    fn queue_block(self: &Arc<HeaderProcessor>, task_id: TaskId) {
-        if let Some(task) = self.task_manager.try_begin(task_id) {
-            let res = self.process_header(&task);
+    fn prepare_header_pow(&self, header: &Header) -> Option<HeaderPow> {
+        if self.statuses_store.read().get(header.hash).optional().unwrap().is_some()
+            || self.check_header_structure_and_time(header).is_err()
+        {
+            return None;
+        }
+        Some(self.calculate_pow(header))
+    }
+
+    fn queue_block(self: &Arc<HeaderProcessor>, task_id: TaskId, pow: Option<HeaderPow>) {
+        if let Some((task, pow)) = self.task_manager.try_begin(task_id, pow) {
+            let res = self.process_header(&task, pow);
 
             let dependent_tasks = self.task_manager.end(
                 task,
@@ -245,14 +259,14 @@ impl HeaderProcessor {
                 },
             );
 
-            for dep in dependent_tasks {
+            for (dep, pow) in dependent_tasks {
                 let processor = self.clone();
-                self.thread_pool.spawn(move || processor.queue_block(dep));
+                self.thread_pool.spawn(move || processor.queue_block(dep, pow));
             }
         }
     }
 
-    fn process_header(&self, task: &BlockTask) -> BlockProcessResult<BlockStatus> {
+    fn process_header(&self, task: &BlockTask, pow: Option<HeaderPow>) -> BlockProcessResult<BlockStatus> {
         let _prune_guard = self.pruning_lock.blocking_read();
         let header = &task.block().header;
         let status_option = self.statuses_store.read().get(header.hash).optional().unwrap();
@@ -263,14 +277,20 @@ impl HeaderProcessor {
             None => {}
         }
 
+        self.check_header_structure_and_time(header)?;
+        let HeaderPow { block_level, meets_target } = pow.unwrap_or_else(|| self.calculate_pow(header));
+        if !meets_target && !self.skip_proof_of_work {
+            return Err(RuleError::InvalidPoW);
+        }
+
         // Validate the header depending on task type
         match task {
             BlockTask::Ordinary { .. } => {
-                let ctx = self.validate_header(header)?;
+                let ctx = self.validate_header(header, block_level)?;
                 self.commit_header(ctx, header);
             }
             BlockTask::Trusted { .. } => {
-                let ctx = self.validate_trusted_header(header)?;
+                let ctx = self.validate_trusted_header(header, block_level)?;
                 self.commit_trusted_header(ctx, header);
             }
         }
@@ -282,9 +302,8 @@ impl HeaderProcessor {
         Ok(StatusHeaderOnly)
     }
 
-    /// Runs full ordinary header validation
-    fn validate_header(&self, header: &Arc<Header>) -> BlockProcessResult<HeaderProcessingContext> {
-        let block_level = self.validate_header_in_isolation(header)?;
+    /// Runs contextual validation after the header passes isolation checks
+    fn validate_header(&self, header: &Arc<Header>, block_level: BlockLevel) -> BlockProcessResult<HeaderProcessingContext> {
         self.validate_parent_relations(header)?;
         let mut ctx = self.build_processing_context(header, block_level);
         self.ghostdag(&mut ctx);
@@ -298,9 +317,8 @@ impl HeaderProcessor {
         Ok(ctx)
     }
 
-    // Runs partial header validation for trusted blocks (currently validates only header-in-isolation and computes GHOSTDAG).
-    fn validate_trusted_header(&self, header: &Arc<Header>) -> BlockProcessResult<HeaderProcessingContext> {
-        let block_level = self.validate_header_in_isolation(header)?;
+    // Trusted headers only need GHOSTDAG computation after isolation checks.
+    fn validate_trusted_header(&self, header: &Arc<Header>, block_level: BlockLevel) -> BlockProcessResult<HeaderProcessingContext> {
         let mut ctx = self.build_processing_context(header, block_level);
         self.ghostdag(&mut ctx);
         Ok(ctx)
