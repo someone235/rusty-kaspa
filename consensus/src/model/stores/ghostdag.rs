@@ -92,9 +92,11 @@ impl GhostdagData {
         Self { blue_score, blue_work, selected_parent, mergeset_blues, mergeset_reds, blues_anticone_sizes }
     }
 
-    pub fn new_with_selected_parent(selected_parent: Hash, k: KType) -> Self {
-        let mut mergeset_blues: Vec<Hash> = Vec::with_capacity((k + 1) as usize);
-        let mut blues_anticone_sizes: BlockHashMap<KType> = BlockHashMap::with_capacity(k as usize);
+    pub fn new_with_selected_parent(selected_parent: Hash, additional_blues: KType) -> Self {
+        let capacity = usize::from(additional_blues) + 1;
+        let mut mergeset_blues: Vec<Hash> = Vec::with_capacity(capacity);
+        // The map can grow if coloring also updates the anticone sizes of earlier blues.
+        let mut blues_anticone_sizes: BlockHashMap<KType> = BlockHashMap::with_capacity(capacity);
         mergeset_blues.push(selected_parent);
         blues_anticone_sizes.insert(selected_parent, 0);
 

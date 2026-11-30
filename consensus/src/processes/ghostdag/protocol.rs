@@ -134,10 +134,11 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
             return GhostdagData::new_with_selected_parent(selected_parent, 1); // k is only a capacity hint here
         }
         let k = self.k;
-        // Initialize new GHOSTDAG block data with the selected parent
-        let mut new_block_data = GhostdagData::new_with_selected_parent(selected_parent, k);
         // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
         let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
+        // The selected parent is already blue. Only candidates in this mergeset can add to the blue list.
+        let additional_blues = KType::try_from(ordered_mergeset.len()).unwrap_or(k).min(k);
+        let mut new_block_data = GhostdagData::new_with_selected_parent(selected_parent, additional_blues);
 
         for blue_candidate in ordered_mergeset.iter().cloned() {
             let coloring = self.check_blue_candidate(&new_block_data, blue_candidate, k);
