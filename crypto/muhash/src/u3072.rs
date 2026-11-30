@@ -173,6 +173,14 @@ impl U3072 {
     }
 
     fn div(&mut self, other: &Self) {
+        if self.is_overflow() {
+            self.full_reduce();
+        }
+        // Finalizing an already normalized or add-only multiset divides by one.
+        if *other == Self::one() {
+            return;
+        }
+
         let inv = if other.is_overflow() {
             let mut new = *other;
             new.full_reduce();
@@ -180,10 +188,6 @@ impl U3072 {
         } else {
             other.inverse()
         };
-        if self.is_overflow() {
-            self.full_reduce();
-        }
-
         self.mul(&inv);
         if self.is_overflow() {
             self.full_reduce();
