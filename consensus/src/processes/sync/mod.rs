@@ -74,6 +74,7 @@ impl<
     /// The result excludes low and includes high. If low == high, returns nothing. If max_blocks is some then it MUST be >= MergeSetSizeLimit
     /// because it returns blocks with MergeSet granularity, so if MergeSet > max_blocks, the function will return nothing which is undesired behavior.
     pub fn antipast_hashes_between(&self, low: Hash, high: Hash, max_blocks: Option<usize>) -> (Vec<Hash>, Hash) {
+        let unbounded = max_blocks.is_none();
         let max_blocks = max_blocks.unwrap_or(usize::MAX);
         assert!(max_blocks >= self.mergeset_size_limit as usize);
 
@@ -83,22 +84,40 @@ impl<
         // We keep original_low to filter out blocks in its past later down the road
         let original_low = low;
         let low = self.find_highest_common_chain_block(low, high);
+        let low_is_on_chain = original_low == low;
 
         let low_bs = self.ghostdag_store.get_blue_score(low).unwrap();
         let high_bs = self.ghostdag_store.get_blue_score(high).unwrap();
         assert!(low_bs <= high_bs);
 
-        let mut highest_reached = low; // The highest chain block we reached before completing/reaching a limit
         let mut blocks = Vec::with_capacity(min(max_blocks, (high_bs - low_bs) as usize));
+        let in_antipast = |hash: &Hash| {
+            // The mergeset excludes the strict past of the selected parent.
+            // If the chain starts at original_low, only original_low itself
+            // can be in its inclusive past.
+            if low_is_on_chain { *hash != low } else { !self.reachability_service.is_dag_ancestor_of(*hash, original_low) }
+        };
+        if unbounded && low != high {
+            // For a full traversal, following parent links is cheaper than
+            // finding the child on the selected chain at each step.
+            blocks.push(high);
+            for current in self.reachability_service.backward_chain_iterator(high, low, false) {
+                let start = blocks.len();
+                let gd = self.ghostdag_store.get_data(current).unwrap();
+                blocks.extend(gd.consensus_ordered_mergeset(self.ghostdag_store.deref()).filter(in_antipast));
+                blocks[start..].reverse();
+            }
+            blocks.reverse();
+            return (blocks, high);
+        }
+
+        let mut highest_reached = low; // The highest chain block we reached before completing/reaching a limit
         for current in self.reachability_service.forward_chain_iterator(low, high, true).skip(1) {
             let gd = self.ghostdag_store.get_data(current).unwrap();
             if blocks.len() + gd.mergeset_size() > max_blocks {
                 break;
             }
-            blocks.extend(
-                gd.consensus_ordered_mergeset(self.ghostdag_store.deref())
-                    .filter(|hash| !self.reachability_service.is_dag_ancestor_of(*hash, original_low)),
-            );
+            blocks.extend(gd.consensus_ordered_mergeset(self.ghostdag_store.deref()).filter(in_antipast));
             highest_reached = current;
         }
 
