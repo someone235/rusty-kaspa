@@ -228,8 +228,20 @@ fn binary_search_descendant(
         assert_hashes_ordered(store, ordered_hashes);
     }
 
-    // `Interval::end` represents the unique number allocated to this block
-    let point = store.get_interval(descendant)?.end;
+    // `Interval::end` represents the unique number allocated to this block.
+    let descendant_interval = store.get_interval(descendant)?;
+    let point = descendant_interval.end;
+
+    // The reachability tree often has a single child along the selected chain.
+    // Read its interval once for both the search and containment check.
+    if let [hash] = ordered_hashes {
+        let interval = store.get_interval(*hash)?;
+        return Ok(if point == interval.start || interval.contains(descendant_interval) {
+            SearchOutput::Found(*hash, 0)
+        } else {
+            SearchOutput::NotFound(usize::from(point > interval.start))
+        });
+    }
 
     // We use an `unwrap` here since otherwise we need to implement `binary_search`
     // ourselves, which is not worth the effort given that this would be an unrecoverable
@@ -239,7 +251,7 @@ fn binary_search_descendant(
         Err(i) => {
             // `i` is where `point` was expected (i.e., point < ordered_hashes[i].interval.start),
             // so we expect `ordered_hashes[i - 1].interval` to be the only candidate to contain `point`
-            if i > 0 && is_chain_ancestor_of(store, ordered_hashes[i - 1], descendant)? {
+            if i > 0 && store.get_interval(ordered_hashes[i - 1])?.contains(descendant_interval) {
                 Ok(SearchOutput::Found(ordered_hashes[i - 1], i - 1))
             } else {
                 Ok(SearchOutput::NotFound(i))

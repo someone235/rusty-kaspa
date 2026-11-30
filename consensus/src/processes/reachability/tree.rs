@@ -4,6 +4,7 @@
 use super::{extensions::ReachabilityStoreIntervalExtensions, inquirer::*, reindex::ReindexOperationContext, *};
 use crate::model::stores::reachability::ReachabilityStore;
 use kaspa_hashes::Hash;
+use smallvec::SmallVec;
 
 /// Adds `new_block` as a child of `parent` in the tree structure. If this block
 /// has no remaining interval to allocate, a reindexing is triggered. When a reindexing
@@ -51,16 +52,18 @@ pub fn find_common_tree_ancestor(store: &(impl ReachabilityStore + ?Sized), bloc
     }
 }
 
-/// Finds a possible new reindex root, based on the `current` reindex root and the selected tip `hint`
-pub fn find_next_reindex_root(
+/// Finds the path to the next reindex root, starting at the current root or the
+/// common ancestor when switching branches.
+fn find_next_reindex_root_path(
     store: &(impl ReachabilityStore + ?Sized),
     current: Hash,
     hint: Hash,
     reindex_depth: u64,
     reindex_slack: u64,
-) -> Result<(Hash, Hash)> {
+) -> Result<(Hash, SmallVec<[Hash; 1]>)> {
     let mut ancestor = current;
     let mut next = current;
+    let mut path = SmallVec::new();
 
     let hint_height = store.get_height(hint)?;
 
@@ -76,7 +79,7 @@ pub fn find_next_reindex_root(
         // Note: In some cases the height of the (hint) selected tip can be lower than the current reindex root height.
         // If that's the case we keep the reindex root unchanged.
         if hint_height < current_height || hint_height - current_height < reindex_slack {
-            return Ok((current, current));
+            return Ok((current, path));
         }
 
         let common = find_common_tree_ancestor(store, hint, current)?;
@@ -96,10 +99,11 @@ pub fn find_next_reindex_root(
         if hint_height - child_height < reindex_depth {
             break;
         }
+        path.push(child);
         next = child;
     }
 
-    Ok((ancestor, next))
+    Ok((ancestor, path))
 }
 
 /// Attempts to advance or move the current reindex root according to the
@@ -119,18 +123,16 @@ pub fn try_advancing_reindex_root(
     let current = store.get_reindex_root()?;
 
     // Find the possible new root
-    let (mut ancestor, next) = find_next_reindex_root(store, current, hint, reindex_depth, reindex_slack)?;
+    let (mut ancestor, path) = find_next_reindex_root_path(store, current, hint, reindex_depth, reindex_slack)?;
+    let next = path.last().copied().unwrap_or(ancestor);
 
     // No update to root, return
     if current == next {
         return Ok(());
     }
 
-    // if ancestor == next {
-    //     trace!("next reindex root is an ancestor of current one, skipping concentration.")
-    // }
-    while ancestor != next {
-        let child = get_next_chain_ancestor_unchecked(store, next, ancestor)?;
+    // Concentration updates intervals. The parent-child links in the path stay valid.
+    for child in path {
         let mut ctx = ReindexOperationContext::new(store, reindex_depth, reindex_slack);
         ctx.concentrate_interval(ancestor, child, child == next)?;
         ancestor = child;

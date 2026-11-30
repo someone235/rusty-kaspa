@@ -393,6 +393,9 @@ impl<'a, T: ReachabilityStore + ?Sized> ReindexOperationContext<'a, T> {
     }
 
     pub(super) fn tighten_intervals_before(&mut self, parent: Hash, children_before: &[Hash]) -> Result<u64> {
+        if children_before.is_empty() {
+            return Ok(0);
+        }
         let sizes = children_before
             .iter()
             .cloned()
@@ -415,6 +418,9 @@ impl<'a, T: ReachabilityStore + ?Sized> ReindexOperationContext<'a, T> {
     }
 
     pub(super) fn tighten_intervals_after(&mut self, parent: Hash, children_after: &[Hash]) -> Result<u64> {
+        if children_after.is_empty() {
+            return Ok(0);
+        }
         let sizes = children_after
             .iter()
             .cloned()
