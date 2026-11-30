@@ -65,6 +65,17 @@ impl CompressedParents {
         }
     }
 
+    /// Adds a level from borrowed parents, allocating only when a new run starts.
+    pub fn push_from_slice(&mut self, parents_at_level: &[Hash]) {
+        if let Some((count, last_parents)) = self.0.last_mut()
+            && last_parents == parents_at_level
+        {
+            *count = count.checked_add(1).expect("exceeded max levels of 255");
+        } else {
+            self.push(parents_at_level.to_vec());
+        }
+    }
+
     /// Sets the direct parents (level 0) to the given value, preserving all other levels.
     ///
     /// NOTE: inefficient implementation, should be used for testing purposes only.

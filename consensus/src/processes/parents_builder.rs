@@ -38,6 +38,35 @@ impl<T: HeaderStoreReader, U: ReachabilityStoreReader, V: RelationsStoreReader> 
     /// Calculates the parents for each level based on the direct parents. Expects the current
     /// global pruning point s.t. at least one of the direct parents is in its inclusive future
     pub fn calc_block_parents(&self, current_pruning_point: Hash, direct_parents: &[Hash]) -> CompressedParents {
+        if let [parent_hash] = direct_parents {
+            let parent = self.headers_store.get_header_with_block_level(*parent_hash).unwrap();
+            assert!(
+                self.reachability_service.is_dag_ancestor_of(current_pruning_point, *parent_hash),
+                "at least one of the parents is expected to be in the future of the pruning point"
+            );
+            let mut parents = CompressedParents::default();
+            for level in 0..=self.max_block_level {
+                let candidates = if level <= parent.block_level {
+                    std::slice::from_ref(&parent.header.hash)
+                } else {
+                    self.parents_at_level(&parent.header, level)
+                };
+                // Preserve the general path's deduplication and insertion order.
+                let deduplicated;
+                let candidates = if candidates.len() <= 1 {
+                    candidates
+                } else {
+                    deduplicated = candidates.iter().copied().unique().collect_vec();
+                    &deduplicated
+                };
+                if level > 0 && candidates == std::slice::from_ref(&self.genesis_hash) {
+                    break;
+                }
+                parents.push_from_slice(candidates);
+            }
+            return parents;
+        }
+
         let mut direct_parent_headers =
             direct_parents.iter().copied().map(|parent| self.headers_store.get_header_with_block_level(parent).unwrap()).collect_vec();
 
