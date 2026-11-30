@@ -139,16 +139,21 @@ impl VirtualStateProcessor {
             // context is not monotonic (the threshold can be crossed), but it is only used by script checks,
             // which we skip for selected-parent transactions.
             let validation_flags = if is_selected_parent { TxValidationFlags::SkipScriptChecks } else { TxValidationFlags::Full };
-            let (validated_transactions, inner_multiset) = self.validate_transactions_with_muhash_in_parallel(
-                &txs,
-                &composed_view,
-                pov_daa_score,
-                self.headers_store.get_daa_score(merged_block).unwrap(),
-                validation_flags,
-                ctx.selected_parent(),
-            );
-
-            ctx.multiset_hash.combine(&inner_multiset);
+            let validated_transactions = if txs.len() == 1 {
+                // The selected parent coinbase was applied above. Other coinbases are never accepted.
+                SmallVec::new()
+            } else {
+                let (validated, inner_multiset) = self.validate_transactions_with_muhash_in_parallel(
+                    &txs,
+                    &composed_view,
+                    pov_daa_score,
+                    self.headers_store.get_daa_score(merged_block).unwrap(),
+                    validation_flags,
+                    ctx.selected_parent(),
+                );
+                ctx.multiset_hash.combine(&inner_multiset);
+                validated
+            };
 
             let mut block_fee = 0u64;
             for (validated_tx, _) in validated_transactions.iter() {
@@ -303,6 +308,9 @@ impl VirtualStateProcessor {
         flags: TxValidationFlags,
         selected_parent: Hash,
     ) -> Vec<(ValidatedTransaction<'a>, u32)> {
+        if txs.len() == 1 {
+            return Vec::new();
+        }
         self.thread_pool.install(|| {
             txs
                 .par_iter() // We can do this in parallel without complications since block body validation already ensured
