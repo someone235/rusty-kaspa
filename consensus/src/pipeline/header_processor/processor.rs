@@ -45,7 +45,7 @@ use rayon::ThreadPool;
 use rocksdb::WriteBatch;
 use std::sync::{Arc, atomic::Ordering};
 
-use super::super::ProcessingCounters;
+use super::super::{MAX_INLINE_BLOCKS, ProcessingCounters};
 use super::HeaderPow;
 
 pub struct HeaderProcessingContext {
@@ -208,7 +208,8 @@ impl HeaderProcessor {
                 }
                 BlockProcessingMessage::Process(task, block_result_transmitter, virtual_state_result_transmitter) => {
                     let header = (task.is_ordinary() && task.block().is_header_only()).then(|| task.block().header.clone());
-                    if let Some(task_id) = self.task_manager.register(task, block_result_transmitter, virtual_state_result_transmitter)
+                    if let Some(task_id) =
+                        self.task_manager.register(task, block_result_transmitter, virtual_state_result_transmitter, header.is_some())
                     {
                         let processor = self.clone();
                         self.thread_pool.spawn(move || {
@@ -238,9 +239,10 @@ impl HeaderProcessor {
         Some(self.calculate_pow(header))
     }
 
-    fn queue_block(self: &Arc<HeaderProcessor>, task_id: TaskId, pow: Option<HeaderPow>) {
-        if let Some((task, pow)) = self.task_manager.try_begin(task_id, pow) {
-            let res = self.process_header(&task, pow);
+    fn queue_block(self: &Arc<HeaderProcessor>, mut task_id: TaskId, mut pow: Option<HeaderPow>) {
+        for _ in 0..MAX_INLINE_BLOCKS {
+            let Some((task, prepared)) = self.task_manager.try_begin(task_id, pow) else { return };
+            let res = self.process_header(&task, prepared);
 
             let dependent_tasks = self.task_manager.end(
                 task,
@@ -259,11 +261,16 @@ impl HeaderProcessor {
                 },
             );
 
-            for (dep, pow) in dependent_tasks {
+            let mut ready = dependent_tasks.into_iter();
+            let Some(next) = ready.next() else { return };
+            for (dep, pow) in ready {
                 let processor = self.clone();
                 self.thread_pool.spawn(move || processor.queue_block(dep, pow));
             }
+            (task_id, pow) = next;
         }
+        let processor = self.clone();
+        self.thread_pool.spawn_fifo(move || processor.queue_block(task_id, pow));
     }
 
     fn process_header(&self, task: &BlockTask, pow: Option<HeaderPow>) -> BlockProcessResult<BlockStatus> {

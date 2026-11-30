@@ -7,3 +7,6 @@ pub mod virtual_processor;
 
 /// Re-export from consensus core
 pub use kaspa_consensus_core::api::counters::{ProcessingCounters, ProcessingCountersSnapshot};
+
+// Keep a short chain on its current worker, then yield it back to the pool.
+pub(crate) const MAX_INLINE_BLOCKS: usize = 8;

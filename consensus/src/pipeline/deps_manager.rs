@@ -183,32 +183,43 @@ impl<T: Default> BlockTaskDependencyManager<T> {
     /// Registers the `(task, result_transmitter)` pair as a pending task. If a task with the same
     /// hash is already pending and has a corresponding internal task group, the task group is updated
     /// with the additional task and the function returns `None` indicating that the task shall
-    /// not be queued for processing yet. The function is expected to be called by a single worker
-    /// controlling the reception of block processing tasks.
+    /// not be queued for processing yet. If the task has no independent preparation, it
+    /// can also wait immediately on an already registered parent.
     pub fn register(
         &self,
         task: BlockTask,
         block_result_transmitter: BlockResultSender,
         virtual_state_result_transmitter: BlockResultSender,
+        prepare_before_dependencies: bool,
     ) -> Option<TaskId> {
         let mut pending = self.pending.lock();
         let hash = task.block().hash();
-        match pending.entry(hash) {
+        let header = match pending.entry(hash) {
             Vacant(e) => {
+                let header = (!prepare_before_dependencies).then(|| task.block().header.clone());
                 e.insert(BlockTaskGroup::new(BlockTaskInternal::new(
                     task,
                     block_result_transmitter,
                     virtual_state_result_transmitter,
                 )));
-                Some(hash)
+                header
             }
             e => {
                 e.and_modify(|g| {
                     g.tasks.push_back(BlockTaskInternal::new(task, block_result_transmitter, virtual_state_result_transmitter));
                 });
-                None
+                return None;
+            }
+        };
+        if let Some(header) = header {
+            for parent in header.direct_parents() {
+                if let Some(parent_task) = pending.get_mut(parent) {
+                    parent_task.dependent_tasks.push((hash, T::default()));
+                    return None;
+                }
             }
         }
+        Some(hash)
     }
 
     /// To be called by worker threads wanting to begin a processing task which was
@@ -278,6 +289,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn registration_defers_work_with_no_preparation() {
+        let manager = BlockTaskDependencyManager::<()>::new();
+        let parent = Hash::from_u64_word(1);
+        let child = Hash::from_u64_word(2);
+        let register = |hash, parents| {
+            let task = BlockTask::Ordinary { block: Block::from_precomputed_hash(hash, parents) };
+            manager.register(task, oneshot::channel().0, oneshot::channel().0, false)
+        };
+        assert_eq!(register(parent, vec![]), Some(parent));
+        assert_eq!(register(child, vec![parent]), None);
+
+        let (task, ()) = manager.try_begin(parent, ()).unwrap();
+        assert_eq!(manager.end(task, |_, _, _| {}), vec![(child, ())]);
+        let (task, ()) = manager.try_begin(child, ()).unwrap();
+        assert!(manager.end(task, |_, _, _| {}).is_empty());
+    }
+
+    #[test]
     fn prepared_work_follows_only_its_task_across_dependencies() {
         let manager = BlockTaskDependencyManager::<Option<u8>>::new();
         let first_parent = Hash::from_u64_word(1);
@@ -286,7 +315,7 @@ mod tests {
         let parents = vec![first_parent, second_parent];
         let register = |hash, parents| {
             let task = BlockTask::Ordinary { block: Block::from_precomputed_hash(hash, parents) };
-            manager.register(task, oneshot::channel().0, oneshot::channel().0)
+            manager.register(task, oneshot::channel().0, oneshot::channel().0, true)
         };
         assert_eq!(register(first_parent, vec![]), Some(first_parent));
         assert_eq!(register(second_parent, vec![]), Some(second_parent));

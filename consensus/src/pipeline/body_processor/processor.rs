@@ -17,7 +17,7 @@ use crate::{
         },
     },
     pipeline::{
-        ProcessingCounters,
+        MAX_INLINE_BLOCKS, ProcessingCounters,
         deps_manager::{BlockProcessingMessage, BlockTaskDependencyManager, TaskId, VirtualStateProcessingMessage},
     },
     processes::{coinbase::CoinbaseManager, transaction_validator::TransactionValidator},
@@ -137,7 +137,9 @@ impl BlockBodyProcessor {
             match msg {
                 BlockProcessingMessage::Exit => break,
                 BlockProcessingMessage::Process(task, block_result_transmitter, virtual_result_transmitter) => {
-                    if let Some(task_id) = self.task_manager.register(task, block_result_transmitter, virtual_result_transmitter) {
+                    if let Some(task_id) =
+                        self.task_manager.register(task, block_result_transmitter, virtual_result_transmitter, false)
+                    {
                         let processor = self.clone();
                         self.thread_pool.spawn(move || {
                             processor.queue_block(task_id);
@@ -154,8 +156,9 @@ impl BlockBodyProcessor {
         self.sender.send(VirtualStateProcessingMessage::Exit).unwrap();
     }
 
-    fn queue_block(self: &Arc<BlockBodyProcessor>, task_id: TaskId) {
-        if let Some((task, ())) = self.task_manager.try_begin(task_id, ()) {
+    fn queue_block(self: &Arc<BlockBodyProcessor>, mut task_id: TaskId) {
+        for _ in 0..MAX_INLINE_BLOCKS {
+            let Some((task, ())) = self.task_manager.try_begin(task_id, ()) else { return };
             let res = self.process_body(task.block(), task.is_trusted());
 
             let dependent_tasks = self.task_manager.end(task, |task, block_result_transmitter, virtual_state_result_transmitter| {
@@ -168,11 +171,16 @@ impl BlockBodyProcessor {
                 }
             });
 
-            for (dep, ()) in dependent_tasks {
+            let mut ready = dependent_tasks.into_iter();
+            let Some((next, ())) = ready.next() else { return };
+            for (dep, ()) in ready {
                 let processor = self.clone();
                 self.thread_pool.spawn(move || processor.queue_block(dep));
             }
+            task_id = next;
         }
+        let processor = self.clone();
+        self.thread_pool.spawn_fifo(move || processor.queue_block(task_id));
     }
 
     fn process_body(self: &Arc<BlockBodyProcessor>, block: &Block, is_trusted: bool) -> BlockProcessResult<BlockStatus> {
