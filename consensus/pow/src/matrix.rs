@@ -66,36 +66,33 @@ impl Matrix {
     pub fn compute_rank(&self) -> usize {
         const EPS: f64 = 1e-9;
         let mut mat_float = self.convert_to_float();
-        let mut rank = 0;
-        let mut row_selected = [false; 64];
-        for i in 0..64 {
-            if i >= 64 {
-                // Required for optimization, See https://github.com/rust-lang/rust/issues/90794
-                unreachable!()
+        let mut remaining = &mut mat_float[..];
+        for col in 0..64 {
+            let Some(pivot_index) = remaining.iter().position(|row| row[col].abs() > EPS) else { continue };
+
+            // Future pivot choices depend on the original row order. Move just the
+            // chosen row to the front, preserving the order of every remaining row.
+            remaining[..=pivot_index].rotate_right(1);
+            let (pivot, rows) = remaining.split_first_mut().unwrap();
+            let divisor = pivot[col];
+            let pivot_tail = &mut pivot[col + 1..];
+            for value in pivot_tail.iter_mut() {
+                *value /= divisor;
             }
-            let mut j = 0;
-            while j < 64 {
-                if !row_selected[j] && mat_float[j][i].abs() > EPS {
-                    break;
-                }
-                j += 1;
-            }
-            if j != 64 {
-                rank += 1;
-                row_selected[j] = true;
-                for p in (i + 1)..64 {
-                    mat_float[j][p] /= mat_float[j][i];
-                }
-                for k in 0..64 {
-                    if k != j && mat_float[k][i].abs() > EPS {
-                        for p in (i + 1)..64 {
-                            mat_float[k][p] -= mat_float[j][p] * mat_float[k][i];
-                        }
+
+            // A selected row is never used again. Eliminate only in the rows that
+            // can still become pivots, keeping the same floating-point operations.
+            for row in rows.iter_mut() {
+                let factor = row[col];
+                if factor.abs() > EPS {
+                    for (value, &pivot_value) in row[col + 1..].iter_mut().zip(pivot_tail.iter()) {
+                        *value -= pivot_value * factor;
                     }
                 }
             }
+            remaining = rows;
         }
-        rank
+        64 - remaining.len()
     }
 
     pub fn heavy_hash(&self, hash: Hash) -> Hash {
@@ -157,6 +154,34 @@ mod tests {
         assert_eq!(matrix.compute_rank(), 64);
 
         matrix.0[0] = matrix.0[1];
+        assert_eq!(matrix.compute_rank(), 63);
+    }
+
+    #[test]
+    fn test_compute_rank_preserves_pivot_order() {
+        // This ill-conditioned matrix distinguishes two pivot orders even at the
+        // full-rank cutoff used in generate(). Pin the consensus floating-point
+        // result for both row orders.
+        let mut matrix = Matrix([[0; 64]; 64]);
+        for i in 0..15 {
+            matrix.0[i][i + 1] = 1;
+            if i < 14 {
+                matrix.0[i][i + 2] = 14;
+            }
+            matrix.0[i][16] = 1;
+        }
+        matrix.0[15][1..17].fill(1);
+        matrix.0[16][1..17].fill(5);
+        for row in &mut matrix.0[..17] {
+            row[17] = row[15] + row[16];
+        }
+        matrix.0[17][0] = 1;
+        for i in 18..64 {
+            matrix.0[i][i] = 1;
+        }
+
+        assert_eq!(matrix.compute_rank(), 64);
+        matrix.0[..17].rotate_left(1);
         assert_eq!(matrix.compute_rank(), 63);
     }
 
