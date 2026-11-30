@@ -405,13 +405,11 @@ async fn block_window_test() {
         let window = consensus
             .window_manager()
             .block_window(&consensus.ghostdag_store().get_data(block_id).unwrap(), WindowType::VaryingWindow(10))
-            .unwrap()
-            .blocks
-            .clone();
+            .unwrap();
 
         let window_hashes: Vec<String> = window
-            .into_sorted_vec()
             .iter()
+            .sorted()
             .map(|item| {
                 let slice = &item.0.hash.as_bytes()[..1];
                 from_utf8(slice).unwrap().to_owned()
@@ -1073,7 +1071,7 @@ async fn difficulty_test() {
         let window_size = consensus.params().difficulty_window_size * consensus.params().difficulty_sample_rate() as usize;
         let ghostdag_data = &consensus.ghostdag_store().get_data(hash).unwrap();
         let window = consensus.window_manager().block_window(ghostdag_data, WindowType::VaryingWindow(window_size)).unwrap();
-        assert_eq!(window.blocks.len(), window_size);
+        assert_eq!(window.len(), window_size);
         let daa_window = consensus.window_manager().calc_daa_window(ghostdag_data, window);
         consensus.window_manager().calculate_difficulty_bits(ghostdag_data, &daa_window)
     }

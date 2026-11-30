@@ -164,10 +164,8 @@ impl<T: HeaderStoreReader, U: GhostdagStoreReader> SampledDifficultyManager<T, U
     }
 
     pub fn calculate_difficulty_bits(&self, window: &BlockWindowHeap, ghostdag_data: &GhostdagData) -> u32 {
-        let mut difficulty_blocks = self.get_difficulty_blocks(window);
-
         // Until there are enough blocks for a valid calculation the difficulty should remain constant.
-        if difficulty_blocks.len() < self.min_difficulty_window_size {
+        if window.len() < self.min_difficulty_window_size {
             let selected_parent = ghostdag_data.selected_parent;
             if selected_parent == self.genesis_hash {
                 return self.genesis_bits;
@@ -177,22 +175,26 @@ impl<T: HeaderStoreReader, U: GhostdagStoreReader> SampledDifficultyManager<T, U
             return self.headers_store.get_bits(selected_parent).unwrap();
         }
 
-        let (min_ts_index, max_ts_index) = difficulty_blocks.iter().position_minmax().into_option().unwrap();
+        let difficulty_blocks_len = (window.len() - 1) as u64;
+        // Only the numerator depends entirely on the sampled blocks. Apply the
+        // manager's timing parameters and maximum target outside the window cache.
+        let numerator = *window.difficulty_numerator.get_or_init(|| {
+            let mut difficulty_blocks = self.get_difficulty_blocks(window);
+            let (min_ts_index, max_ts_index) = difficulty_blocks.iter().position_minmax().into_option().unwrap();
+            let min_ts = difficulty_blocks[min_ts_index].timestamp;
+            let max_ts = difficulty_blocks[max_ts_index].timestamp;
 
-        let min_ts = difficulty_blocks[min_ts_index].timestamp;
-        let max_ts = difficulty_blocks[max_ts_index].timestamp;
-
-        // We remove the minimal block because we want the average target for the internal window.
-        difficulty_blocks.swap_remove(min_ts_index);
-
-        // We need Uint320 to avoid overflow when summing and multiplying by the window size.
-        let difficulty_blocks_len = difficulty_blocks.len() as u64;
-        let targets_sum: Uint320 =
-            difficulty_blocks.into_iter().map(|diff_block| Uint320::from(Uint256::from_compact_target_bits(diff_block.bits))).sum();
-        let average_target = targets_sum / difficulty_blocks_len;
-        let measured_duration = max(max_ts - min_ts, 1);
-        let expected_duration = self.target_time_per_block * self.difficulty_sample_rate * difficulty_blocks_len; // This does differ from FullDifficultyManager version
-        let new_target = average_target * measured_duration / expected_duration;
+            // We remove the minimal block because we want the average target for the internal window.
+            difficulty_blocks.swap_remove(min_ts_index);
+            let targets_sum: Uint320 = difficulty_blocks
+                .into_iter()
+                .map(|diff_block| Uint320::from(Uint256::from_compact_target_bits(diff_block.bits)))
+                .sum();
+            let average_target = targets_sum / difficulty_blocks_len;
+            average_target * max(max_ts - min_ts, 1)
+        });
+        let expected_duration = self.target_time_per_block * self.difficulty_sample_rate * difficulty_blocks_len;
+        let new_target = numerator / expected_duration;
 
         Uint256::try_from(new_target.min(self.max_difficulty_target)).expect("max target < Uint256::MAX").compact_target_bits()
     }

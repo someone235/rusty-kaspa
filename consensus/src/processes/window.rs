@@ -472,11 +472,80 @@ impl BoundedSizeBlockHeap {
 
     // This method is intended to be used to merge the ancestor heap with the current heap.
     fn merge_ancestor_heap(&mut self, ancestor_heap: &mut BlockWindowHeap) {
-        self.binary_heap.blocks.append(&mut ancestor_heap.blocks);
+        self.binary_heap.append(ancestor_heap);
         // Below we saturate for cases where ancestor may be close to, the origin, or genesis.
         // Note: this is a no-op if overflow_amount is 0, i.e. because of the saturating sub, the sum of the two heaps is less or equal to the size bound.
         for _ in 0..self.binary_heap.len().saturating_sub(self.size_bound) {
-            self.binary_heap.blocks.pop();
+            self.binary_heap.pop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::stores::{
+        ghostdag::MemoryGhostdagStore,
+        headers::{DbHeadersStore, HeaderStore},
+    };
+    use kaspa_consensus_core::header::Header;
+    use kaspa_database::{
+        create_temp_db,
+        prelude::{CachePolicy, ConnBuilder},
+    };
+
+    #[test]
+    fn sampled_window_calculations() {
+        let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let headers = Arc::new(DbHeadersStore::new(db, CachePolicy::Count(8), CachePolicy::Count(8)));
+        let bits = |target| Uint256::from_u64(target).compact_target_bits();
+        let samples = [(10, 100), (20, 200), (30, 300), (60, 500)].map(|(time, target)| {
+            let hash = Hash::from_u64_word(time);
+            let mut header = Header::from_precomputed_hash(hash, vec![]);
+            header.timestamp = time;
+            header.bits = bits(target);
+            headers.insert(hash, Arc::new(header), 0).unwrap();
+            Reverse(SortableBlock::new(hash, time.into()))
+        });
+        let difficulty_for = |block_time_ms| {
+            SampledDifficultyManager::new(
+                headers.clone(),
+                Arc::new(MemoryGhostdagStore::new()),
+                Hash::default(),
+                bits(1),
+                Uint256::MAX,
+                4,
+                3,
+                1,
+                block_time_ms,
+            )
+        };
+        let difficulty = difficulty_for(10);
+        let median = SampledPastMedianTimeManager::new(headers.clone(), 0);
+        let mut window = BlockWindowHeap::new();
+
+        // Below the minimum window size, two blocks can share a window but inherit different parent values.
+        for (sample, expected_time, expected_target) in [(&samples[0], 10, 100), (&samples[3], 60, 500)] {
+            let data = GhostdagData { selected_parent: sample.0.hash, ..Default::default() };
+            assert_eq!(difficulty.calculate_difficulty_bits(&window, &data), bits(expected_target));
+            assert_eq!(median.calc_past_median_time(&window, data.selected_parent).unwrap(), expected_time);
+        }
+
+        window.extend(samples[..3].iter().cloned());
+        let data = GhostdagData { selected_parent: samples[0].0.hash, ..Default::default() };
+        // ((200 + 300) / 2) * (30 - 10) / (10 * 2) = 250. Repeat against the warm window.
+        for _ in 0..2 {
+            assert_eq!(difficulty.calculate_difficulty_bits(&window, &data), bits(250));
+            assert_eq!(median.calc_past_median_time(&window, data.selected_parent).unwrap(), 20);
+        }
+        assert_eq!(difficulty_for(20).calculate_difficulty_bits(&window, &data), bits(125));
+
+        let mut next = window.clone();
+        next.push(samples[3].clone());
+        // ((200 + 300 + 500) / 3) * (60 - 10) / (10 * 3) = 555 after integer division.
+        assert_eq!(difficulty.calculate_difficulty_bits(&next, &data), bits(555));
+        assert_eq!(median.calc_past_median_time(&next, data.selected_parent).unwrap(), 30);
+        assert_eq!(difficulty.calculate_difficulty_bits(&window, &data), bits(250));
+        assert_eq!(median.calc_past_median_time(&window, data.selected_parent).unwrap(), 20);
     }
 }

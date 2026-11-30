@@ -2,28 +2,32 @@ use crate::processes::ghostdag::ordering::SortableBlock;
 use kaspa_consensus_core::BlockHasher;
 use kaspa_database::prelude::{Cache, CachePolicy};
 use kaspa_hashes::Hash;
+use kaspa_math::Uint320;
 use kaspa_utils::mem_size::MemSizeEstimator;
 use std::{
     cmp::Reverse,
     collections::BinaryHeap,
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Clone, Default)]
 pub struct BlockWindowHeap {
-    pub blocks: BinaryHeap<Reverse<SortableBlock>>,
+    blocks: BinaryHeap<Reverse<SortableBlock>>,
+    // Consecutive blocks share the same heap when their mergesets add no samples.
+    pub(crate) difficulty_numerator: OnceLock<Uint320>,
+    pub(crate) past_median_time: OnceLock<u64>,
 }
 
 impl MemSizeEstimator for BlockWindowHeap {}
 
 impl BlockWindowHeap {
     pub fn new() -> Self {
-        Self { blocks: Default::default() }
+        Self::default()
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
-        Self { blocks: BinaryHeap::with_capacity(capacity) }
+        Self { blocks: BinaryHeap::with_capacity(capacity), ..Default::default() }
     }
 }
 
@@ -37,6 +41,8 @@ impl Deref for BlockWindowHeap {
 
 impl DerefMut for BlockWindowHeap {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.difficulty_numerator.take();
+        self.past_median_time.take();
         &mut self.blocks
     }
 }
