@@ -3,7 +3,11 @@
 //   node testing/integration/ibd-bench.mjs run /tmp/ibd-fixture --kaspad=target/release/kaspad
 //
 // Prepare mines a single simnet chain with one coinbase per block. Run replays
-// the same chain over loopback into fresh databases for ~60s of measured IBD.
+// the same chain over loopback into fresh databases. The default 20,000-block
+// fixture supports fast iteration with --seconds=N (default 60s in aggregate).
+// For reporting, prepare a larger fixture with --blocks=N, sized so the
+// baseline takes about 60s in one sync, then run with --trials=1 (or more).
+// Reuse that fixture for the optimized receiver even if it finishes sooner.
 // Source setup, peer connection, correctness checks and teardown are untimed.
 // For a before/after comparison, prepare once and pass the same fixture and
 // --source-kaspad=PATH to both runs, changing only the receiver's --kaspad.
@@ -27,16 +31,22 @@ const { values, positionals: [command, directory, ...extra] } = parseArgs({
         kaspad: { type: 'string', default: 'target/release/kaspad' },
         'source-kaspad': { type: 'string' },
         blocks: { type: 'string', default: '20000' },
-        seconds: { type: 'string', default: '60' },
+        seconds: { type: 'string' },
+        trials: { type: 'string' },
     },
 });
 if (!['prepare', 'run'].includes(command) || !directory || extra.length) {
-    throw Error('Usage: ibd-bench.mjs prepare|run FIXTURE [--kaspad=PATH] [--source-kaspad=PATH] [--blocks=20000] [--seconds=60]');
+    throw Error('Usage: ibd-bench.mjs prepare|run FIXTURE [--kaspad=PATH] [--source-kaspad=PATH] [--blocks=20000] [--seconds=60 | --trials=N]');
 }
 const fixture = resolve(directory);
 const blocks = Number(values.blocks);
-const seconds = Number(values.seconds);
+const seconds = Number(values.seconds ?? '60');
+const fixedTrials = values.trials === undefined ? undefined : Number(values.trials);
 assert(Number.isSafeInteger(blocks) && blocks > 0 && Number.isFinite(seconds) && seconds > 0);
+if (fixedTrials !== undefined) {
+    assert(Number.isSafeInteger(fixedTrials) && fixedTrials > 0, '--trials must be a positive integer');
+    assert(values.seconds === undefined, 'Choose either --seconds or --trials');
+}
 const manifestPath = join(fixture, 'ibd-fixture.json');
 const sourceBinary = resolve(values['source-kaspad'] ?? values.kaspad);
 const receiverBinary = resolve(values.kaspad);
@@ -72,7 +82,10 @@ async function withNode(binary, appdir, operation) {
     const lines = createInterface({ input: child.stdout });
     lines.on('line', line => {
         lastLine = line;
-        if (line.includes('IBD started with peer')) timing.start = performance.now();
+        if (line.includes('IBD started with peer')) {
+            if (timing.start !== undefined) fault = Error('Expected a single uninterrupted IBD session');
+            timing.start = performance.now();
+        }
         const completed = line.match(/IBD: Processed (\d+) (block headers|blocks) \(100%\)$/);
         if (completed?.[2] === 'block headers') {
             timing.headerCount = Number(completed[1]);
@@ -131,10 +144,16 @@ if (command === 'prepare') {
     await mkdir(fixture);
     await withNode(sourceBinary, fixture, async ({ rpc }) => {
         const genesis = (await rpc('getSink')).sink;
+        // Match simnet's 10 BPS cadence so the synthetic chain's difficulty
+        // reflects its block timestamps, independently of fixture generation speed.
+        const blockIntervalMs = 100;
+        const firstTimestamp = Date.now() - (blocks - 1) * blockIntervalMs;
         for (let i = 0; i < blocks; i++) {
             const { block } = await rpc('getBlockTemplate', { payAddress, extraData: [] });
+            block.header.timestamp = firstTimestamp + i * blockIntervalMs;
             const { report } = await rpc('submitBlock', { block, allowNonDaaBlocks: false });
-            assert.equal(report.type, 'success', JSON.stringify(report));
+            assert.equal(report.type, 'success', `Block ${i + 1}: ${JSON.stringify(report)}`);
+            if ((i + 1) % 20_000 === 0) console.error(`Prepared ${i + 1} / ${blocks} blocks`);
         }
         const { sink, pruningPointHash } = await rpc('getBlockDagInfo');
         assert.equal(pruningPointHash, genesis, 'Fixture exceeded simnet pruning depth');
@@ -146,7 +165,9 @@ if (command === 'prepare') {
 } else {
     const expected = JSON.parse(await readFile(manifestPath, 'utf8'));
     await withNode(sourceBinary, fixture, async source => {
-        assert.equal((await source.rpc('getSink')).sink, expected.sink, 'Fixture tip changed');
+        const { sink, pruningPointHash } = await source.rpc('getBlockDagInfo');
+        assert.equal(sink, expected.sink, 'Fixture tip changed');
+        assert.equal(pruningPointHash, expected.genesis, 'Expected a fixture that can sync from genesis');
         console.log(JSON.stringify({ fixture, sourceBinary, receiverBinary, sink: expected.sink, blocks: expected.blocks }));
         let total = 0;
         let trials = 0;
@@ -177,8 +198,8 @@ if (command === 'prepare') {
             } finally {
                 await rm(destination, { recursive: true, force: true });
             }
-            // Round to the nearest whole download so every sample checks the final state.
-        } while (total + total / trials / 2 < seconds);
+            // For a time budget, round to the nearest whole download.
+        } while (fixedTrials === undefined ? total + total / trials / 2 < seconds : trials < fixedTrials);
         console.log(JSON.stringify({ trials, measuredSeconds: total, meanSeconds: total / trials, blocksPerSecond: trials * expected.blocks / total }));
     });
 }
