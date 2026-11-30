@@ -980,17 +980,27 @@ staging selected tip ({}) is too small or negative. Aborting IBD...",
                 self.incoming_route.id()
             ))
             .await?;
-        for &expected_hash in chunk {
+        // Fetch the locally known headers in request order while the peer sends the bodies.
+        // One blocking task is enough for the whole IBD batch.
+        let hashes = chunk.to_vec();
+        let headers = consensus
+            .clone()
+            .spawn_blocking(move |c| {
+                hashes
+                    .into_iter()
+                    .map(|hash| {
+                        c.get_header(hash).map_err(|err| {
+                            ProtocolError::OtherOwned(format!("syncee inconsistency: missing block header for {}, err: {}", hash, err))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .await?;
+        for blk_header in headers {
             let msg = dequeue_with_timeout!(self.incoming_route, Payload::BlockBody)?;
-            // TODO (relaxed): make header queries in a batch.
-            let blk_header = consensus.async_get_header(expected_hash).await.map_err(|err| {
-                // Conceptually this indicates local inconsistency, since we received the expected hashes via a local
-                // get_missing_block_body_hashes call. However for now we fail gracefully and only disconnect from this peer.
-                ProtocolError::OtherOwned(format!("syncee inconsistency: missing block header for {}, err: {}", expected_hash, err))
-            })?;
             let blk_body: BlockBody = msg.try_into()?;
             if blk_body.is_empty() {
-                return Err(ProtocolError::OtherOwned(format!("sent empty block body for block {}", expected_hash)));
+                return Err(ProtocolError::OtherOwned(format!("sent empty block body for block {}", blk_header.hash)));
             }
             let block = Block { header: blk_header, transactions: blk_body.into() };
             current_daa_score = block.header.daa_score;
