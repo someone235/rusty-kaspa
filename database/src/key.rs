@@ -14,7 +14,11 @@ impl DbKey {
     where
         TKey: Clone + AsRef<[u8]>,
     {
-        Self { path: prefix.iter().chain(key.as_ref().iter()).copied().collect(), prefix_len: prefix.len() }
+        let key = key.as_ref();
+        let mut path = SmallVec::with_capacity(prefix.len() + key.len());
+        path.extend_from_slice(prefix);
+        path.extend_from_slice(key);
+        Self { path, prefix_len: prefix.len() }
     }
 
     pub fn new_with_bucket<TKey, TBucket>(prefix: &[u8], bucket: TBucket, key: TKey) -> Self
@@ -50,7 +54,7 @@ impl DbKey {
     where
         TBucket: Copy + AsRef<[u8]>,
     {
-        self.path.extend(bucket.as_ref().iter().copied());
+        self.path.extend_from_slice(bucket.as_ref());
         self.prefix_len += bucket.as_ref().len();
     }
 
@@ -58,7 +62,7 @@ impl DbKey {
     where
         TKey: Clone + AsRef<[u8]>,
     {
-        self.path.extend(key.as_ref().iter().copied());
+        self.path.extend_from_slice(key.as_ref());
         self.prefix_len += key.as_ref().len();
     }
 
@@ -74,7 +78,7 @@ impl DbKey {
     where
         TSuffix: AsRef<[u8]>,
     {
-        self.path.extend(suffix.as_ref().iter().copied());
+        self.path.extend_from_slice(suffix.as_ref());
     }
 
     pub fn prefix_len(&self) -> usize {

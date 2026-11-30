@@ -6,24 +6,6 @@ use std::mem::MaybeUninit;
 pub struct Matrix([[u16; 64]; 64]);
 
 impl Matrix {
-    // pub fn generate(hash: Hash) -> Self {
-    //     let mut generator = XoShiRo256PlusPlus::new(hash);
-    //     let mut mat = Matrix([[0u16; 64]; 64]);
-    //     loop {
-    //         for i in 0..64 {
-    //             for j in (0..64).step_by(16) {
-    //                 let val = generator.u64();
-    //                 for shift in 0..16 {
-    //                     mat.0[i][j + shift] = (val >> (4 * shift) & 0x0F) as u16;
-    //                 }
-    //             }
-    //         }
-    //         if mat.compute_rank() == 64 {
-    //             return mat;
-    //         }
-    //     }
-    // }
-
     #[inline(always)]
     pub fn generate(hash: Hash) -> Self {
         let mut generator = XoShiRo256PlusPlus::new(hash);
@@ -37,16 +19,14 @@ impl Matrix {
 
     #[inline(always)]
     fn rand_matrix_no_rank_check(generator: &mut XoShiRo256PlusPlus) -> Self {
-        Self(array_from_fn(|_| {
-            let mut val = 0;
-            array_from_fn(|j| {
-                let shift = j % 16;
-                if shift == 0 {
-                    val = generator.u64();
-                }
-                ((val >> (4 * shift)) & 0x0F) as u16
-            })
-        }))
+        let mut mat = Self([[0; 64]; 64]);
+        for row in &mut mat.0 {
+            for chunk in row.as_chunks_mut::<16>().0 {
+                let bits = generator.u64();
+                *chunk = std::array::from_fn(|i| ((bits >> (4 * i)) & 0x0f) as u16);
+            }
+        }
+        mat
     }
 
     #[inline(always)]
@@ -96,24 +76,17 @@ impl Matrix {
     }
 
     pub fn heavy_hash(&self, hash: Hash) -> Hash {
-        // SAFETY: An uninitialized MaybrUninit is always safe.
-        let mut vec: [MaybeUninit<u8>; 64] = unsafe { MaybeUninit::uninit().assume_init() };
-        for (i, element) in hash.as_bytes().into_iter().enumerate() {
-            vec[2 * i].write(element >> 4);
-            vec[2 * i + 1].write(element & 0x0F);
-        }
-        // SAFETY: The loop above wrote into all indexes.
-        let vec: [u8; 64] = unsafe { std::mem::transmute(vec) };
+        let nibbles = hash.as_bytes().map(|byte| [u16::from(byte >> 4), u16::from(byte & 0x0f)]);
 
-        // Matrix-vector multiplication, convert to 4 bits, and then combine back to 8 bits.
+        // Both inputs contain nibbles, so each dot product is at most 64 * 15 * 15.
+        // Wrapping arithmetic allows vectorization even in overflow-checked builds.
+        let dot_product = |row: &[u16; 64]| -> u16 {
+            row.iter().zip(nibbles.as_flattened()).fold(0u16, |sum, (&a, &b)| sum.wrapping_add(a.wrapping_mul(b)))
+        };
         let mut product: [u8; 32] = array_from_fn(|i| {
-            let mut sum1 = 0;
-            let mut sum2 = 0;
-            for (j, &elem) in vec.iter().enumerate() {
-                sum1 += self.0[2 * i][j] * (elem as u16);
-                sum2 += self.0[2 * i + 1][j] * (elem as u16);
-            }
-            ((sum1 >> 10) << 4) as u8 | (sum2 >> 10) as u8
+            let hi = dot_product(&self.0[2 * i]) >> 10;
+            let lo = dot_product(&self.0[2 * i + 1]) >> 10;
+            ((hi << 4) | lo) as u8
         });
 
         // Concatenate 4 LSBs back to 8 bit xor with sum1

@@ -88,6 +88,15 @@ impl RocksDbPreset {
 
         // Use the provided memory budget (typically 64MB)
         opts.optimize_level_style_compaction(mem_budget);
+
+        // IBD probes several append-only stores before inserting each new hash.
+        // Filter these misses in both mutable tables and flushed SST files.
+        opts.set_memtable_whole_key_filtering(true);
+        opts.set_memtable_prefix_bloom_ratio(0.02);
+        let mut table = rocksdb::BlockBasedOptions::default();
+        table.set_bloom_filter(10.0, false);
+        table.set_cache_index_and_filter_blocks(true);
+        opts.set_block_based_table_factory(&table);
     }
 
     /// Apply HDD preset configuration (HDD-optimized settings)

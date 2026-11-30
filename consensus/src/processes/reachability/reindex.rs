@@ -9,13 +9,13 @@ use std::collections::VecDeque;
 pub(super) struct ReindexOperationContext<'a, T: ReachabilityStore + ?Sized> {
     store: &'a mut T,
     subtree_sizes: BlockHashMap<u64>, // Cache for subtree sizes computed during this operation
-    _depth: u64,
+    depth: u64,
     slack: u64,
 }
 
 impl<'a, T: ReachabilityStore + ?Sized> ReindexOperationContext<'a, T> {
     pub(super) fn new(store: &'a mut T, depth: u64, slack: u64) -> Self {
-        Self { store, subtree_sizes: BlockHashMap::new(), _depth: depth, slack }
+        Self { store, subtree_sizes: BlockHashMap::new(), depth, slack }
     }
 
     /// Traverses the reachability subtree that's defined by the new child
@@ -460,14 +460,13 @@ impl<'a, T: ReachabilityStore + ?Sized> ReindexOperationContext<'a, T> {
         // Propagate interval only if the chosen `child` is the final reindex root AND
         // the new interval doesn't contain the previous one
         if is_final_reindex_root && !allocation.contains(current) {
-            /*
-            We deallocate slack on both sides as an optimization. Were we to
-            assign the fully allocated interval, the next time the reindex root moves we
-            would need to propagate intervals again. However when we do allocate slack,
-            next time this method is called (next time the reindex root moves), `allocation` is likely to contain `current`.
-            Note that below following the propagation we reassign the full `allocation` to `child`.
-            */
-            let narrowed = Interval::new(allocation.start + self.slack, allocation.end - self.slack);
+            // Each advance reserves slack on both sides of the next root. Leave enough
+            // room for the roots on the current tip path so they can advance without
+            // rewriting the same descendants at every other block.
+            self.count_subtrees(child)?;
+            let spare = allocation.size() - self.subtree_sizes[&child];
+            let margin = self.slack.saturating_mul(self.depth).min(spare / 4);
+            let narrowed = Interval::new(allocation.start + margin, allocation.end - margin);
             self.store.set_interval(child, narrowed)?;
             self.propagate_interval(child)?;
         }
@@ -495,6 +494,27 @@ mod tests {
         processes::reachability::interval::Interval,
     };
     use kaspa_consensus_core::blockhash;
+
+    #[test]
+    fn consecutive_root_advances_reuse_propagated_intervals() {
+        let mut store = MemoryReachabilityStore::new();
+        let root: Hash = 1.into();
+        StoreBuilder::new(&mut store).add_block(root, blockhash::NONE);
+        store.set_interval(root, Interval::new(1, 1000)).unwrap();
+        for i in 2u64..=6 {
+            StoreBuilder::new(&mut store).add_block(i.into(), (i - 1).into());
+            store.set_interval(i.into(), Interval::new(1, 1001 - i)).unwrap();
+        }
+
+        let mut ctx = ReindexOperationContext::new(&mut store, 4, 10);
+        ctx.concentrate_interval(root, 2.into(), true).unwrap();
+        let leaf_interval = ctx.store.get_interval(6.into()).unwrap();
+        for i in 2u64..=4 {
+            ctx.concentrate_interval(i.into(), (i + 1).into(), true).unwrap();
+            assert_eq!(ctx.store.get_interval(6.into()).unwrap(), leaf_interval);
+        }
+        store.validate_intervals(root).unwrap();
+    }
 
     #[test]
     fn test_count_subtrees() {
