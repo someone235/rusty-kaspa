@@ -52,7 +52,7 @@ use kaspa_consensus_core::{
     acceptance_data::AcceptanceData,
     api::args::{TransactionValidationArgs, TransactionValidationBatchArgs},
     block::{BlockTemplate, MutableBlock, TemplateBuildMode, TemplateTransactionSelector},
-    blockstatus::BlockStatus::{StatusDisqualifiedFromChain, StatusUTXOValid},
+    blockstatus::BlockStatus::{StatusDisqualifiedFromChain, StatusUTXOPendingVerification, StatusUTXOValid},
     coinbase::MinerData,
     config::genesis::GenesisBlock,
     header::Header,
@@ -74,7 +74,7 @@ use kaspa_consensus_notify::{
 };
 use kaspa_consensusmanager::SessionLock;
 use kaspa_core::{debug, info, time::unix_now, trace, warn};
-use kaspa_database::prelude::{StoreError, StoreResultExt, StoreResultUnitExt};
+use kaspa_database::prelude::{StoreResultExt, StoreResultUnitExt};
 use kaspa_hashes::{Hash, ZERO_HASH};
 use kaspa_muhash::MuHash;
 use kaspa_notify::{events::EventType, notifier::Notify};
@@ -432,13 +432,18 @@ impl VirtualStateProcessor {
                 continue;
             }
 
-            match self.utxo_diffs_store.get(current) {
-                Ok(mergeset_diff) => {
+            let status = self.statuses_store.read().get(current).unwrap();
+            // The diff and StatusUTXOValid are committed in the same write batch.
+            // A pending block has no diff, so it needs no versioned DB lookup.
+            let mergeset_diff =
+                if status == StatusUTXOPendingVerification { None } else { self.utxo_diffs_store.get(current).optional().unwrap() };
+            match mergeset_diff {
+                Some(mergeset_diff) => {
                     diff.with_diff_in_place(mergeset_diff.deref()).unwrap();
                     diff_point = current;
                 }
-                Err(StoreError::KeyNotFound(_)) => {
-                    if self.statuses_store.read().get(current).unwrap() == StatusDisqualifiedFromChain {
+                None => {
+                    if status == StatusDisqualifiedFromChain {
                         // Current block is already known to be disqualified
                         continue;
                     }
@@ -487,7 +492,6 @@ impl VirtualStateProcessor {
                         }
                     }
                 }
-                Err(err) => panic!("unexpected error {err}"),
             }
         }
         // Report counters

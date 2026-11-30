@@ -20,9 +20,13 @@ impl BlockBodyProcessor {
         Self::check_only_one_coinbase(block)?;
         self.check_transactions_in_isolation(block)?;
         let mass = self.check_block_mass(block)?;
-        self.check_duplicate_transactions(block)?;
-        self.check_block_double_spends(block)?;
-        self.check_no_chained_transactions(block)?;
+        // A validated coinbase has no inputs. These checks only apply if the
+        // block also contains non-coinbase transactions.
+        if block.transactions.len() > 1 {
+            self.check_duplicate_transactions(block)?;
+            self.check_block_double_spends(block)?;
+            self.check_no_chained_transactions(block)?;
+        }
         Ok(mass)
     }
 
