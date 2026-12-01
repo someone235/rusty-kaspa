@@ -9,7 +9,7 @@ use kaspa_core::time::unix_now;
 use kaspa_database::prelude::StoreResultExt;
 use kaspa_pow::calc_level_from_pow;
 
-impl HeaderProcessor {
+impl HeaderValidator {
     pub(super) fn check_header_structure_and_time(&self, header: &Header) -> BlockProcessResult<()> {
         self.check_header_version(header)?;
         self.check_block_timestamp_in_isolation(header)?;

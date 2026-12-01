@@ -488,8 +488,9 @@ impl VirtualStateProcessor {
         let mut commits = ChainCommits::default();
         let chain = self.reachability_service.forward_chain_iterator(split_point, to, true).tuple_windows().chunks(32);
         let mut groups = (&chain).into_iter().map(|chunk| chunk.collect::<smallvec::SmallVec<[(Hash, Hash); 32]>>());
+        let working_diff = Arc::new(parking_lot::RwLock::new(std::mem::take(diff)));
         let mut pending = groups.next().map(|blocks| {
-            let work = self.prepare_chain_blocks(&blocks, &stores.utxo_set, diff, &BlockLookahead::default());
+            let work = self.prepare_chain_blocks(&blocks, &stores.utxo_set, Arc::clone(&working_diff), &PreparedGroup::default());
             (blocks, work)
         });
         let mut blocks = smallvec::SmallVec::<[(Hash, Hash); 32]>::new().into_iter();
@@ -506,7 +507,7 @@ impl VirtualStateProcessor {
                 prepared = work.finish();
                 pending = groups.next().map(|next| {
                     let lookahead = if group[0].0 == diff_point {
-                        self.prepare_chain_blocks(&next, &stores.utxo_set, diff, &work)
+                        self.prepare_chain_blocks(&next, &stores.utxo_set, Arc::clone(&working_diff), &prepared)
                     } else {
                         BlockLookahead::default()
                     };
@@ -537,7 +538,7 @@ impl VirtualStateProcessor {
             }
             match mergeset_diff {
                 Some(mergeset_diff) => {
-                    diff.with_diff_in_place(mergeset_diff.deref()).unwrap();
+                    working_diff.write().with_diff_in_place(mergeset_diff.deref()).unwrap();
                     diff_point = current;
                 }
                 None => {
@@ -563,7 +564,8 @@ impl VirtualStateProcessor {
                         .tip(selected_parent)
                         .map(|c| c.multiset.clone())
                         .unwrap_or_else(|| self.utxo_multisets_store.get(selected_parent).unwrap());
-                    let selected_parent_utxo_view = (&stores.utxo_set).compose(&*diff);
+                    let current_diff = working_diff.read();
+                    let selected_parent_utxo_view = (&stores.utxo_set).compose(&*current_diff);
 
                     let mut ctx = UtxoProcessingContext::new(mergeset_data.into(), selected_parent_multiset_hash);
 
@@ -583,6 +585,7 @@ impl VirtualStateProcessor {
                         &commits,
                     );
 
+                    drop(current_diff);
                     match res {
                         Err(rule_error) => {
                             self.flush_chain(&mut commits, &samples);
@@ -594,7 +597,7 @@ impl VirtualStateProcessor {
                             debug!("VIRTUAL PROCESSOR, UTXO validated for {current}");
 
                             // Accumulate the diff
-                            diff.with_diff_in_place(ctx.mergeset_diff.value().as_ref()).unwrap();
+                            working_diff.write().with_diff_in_place(ctx.mergeset_diff.value().as_ref()).unwrap();
                             // Update the diff point
                             diff_point = current;
                             // Count lane updates from verified chain blocks
@@ -635,6 +638,7 @@ impl VirtualStateProcessor {
                 }
             }
         }
+        *diff = std::mem::take(&mut *working_diff.write());
         // Report counters
         self.counters.chain_block_counts.fetch_add(chain_block_counter, Ordering::Relaxed);
         self.counters.lane_update_counts.fetch_add(lane_update_counter, Ordering::Relaxed);
@@ -795,7 +799,7 @@ impl VirtualStateProcessor {
             context_hash,
             current_blue_score,
             &lane_updates,
-            data.miner_payload_leaves,
+            data.miner_payload_root,
             selected_parent,
             inactivity_shortcut_block,
             inactivity_shortcut,

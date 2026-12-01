@@ -1,5 +1,5 @@
-//! Read-your-writes view used by the ordered header receiver. The thread scope
-//! ends before its RocksDB batch and all shared store caches are published.
+//! Read-your-writes view local to the ordered header receiver. A streaming receiver keeps
+//! detached groups visible while its publisher commits them in order under the public store locks.
 use super::{
     block_window_cache::BlockWindowHeap, ghostdag::GhostdagData, headers::HeaderWithBlockLevel, reachability::ReachabilityChanges,
 };
@@ -31,6 +31,7 @@ struct View {
     stores: [usize; 7],
     headers: BlockHashMap<StagedHeader>,
     writes: HeaderWrites,
+    previous: Vec<Arc<HeaderWrites>>,
     difficulty_cache: usize,
     median_cache: usize,
 }
@@ -44,6 +45,15 @@ pub(crate) fn start(stores: [usize; 7], difficulty_cache: usize, median_cache: u
         assert!(view.is_none());
         *view = Some(View { stores, difficulty_cache, median_cache, ..Default::default() });
     });
+}
+/// Keep the complete logical state visible to subsequent validation until its ordered publisher finishes.
+pub(crate) fn detach() -> Arc<HeaderWrites> {
+    CURRENT.with_borrow_mut(|view| {
+        let view = view.as_mut().unwrap();
+        let writes = Arc::new(std::mem::take(&mut view.writes));
+        view.previous.push(writes.clone());
+        writes
+    })
 }
 pub(crate) fn finish() -> Option<HeaderWrites> {
     CURRENT.with_borrow_mut(|view| view.take().map(|view| view.writes))
@@ -71,7 +81,7 @@ pub(crate) fn insert(hash: Hash, data: StagedHeader) {
 pub(crate) fn status<S>(store: &S, hash: Hash) -> Option<BlockStatus> {
     CURRENT.with_borrow(|view| {
         let view = for_store(view, store)?;
-        if view.writes.invalid.contains(&hash) {
+        if view.writes.invalid.contains(&hash) || view.previous.iter().any(|w| w.invalid.contains(&hash)) {
             Some(BlockStatus::StatusInvalid)
         } else {
             view.headers.contains_key(&hash).then_some(BlockStatus::StatusHeaderOnly)
@@ -99,15 +109,19 @@ pub(crate) fn window(cache: usize, hash: Hash) -> Option<Arc<BlockWindowHeap>> {
         }
     })
 }
-pub(crate) fn with_reachability<S, T>(store: &S, f: impl FnOnce(&ReachabilityChanges) -> Option<T>) -> Option<T> {
-    CURRENT.with_borrow(|view| f(&for_store(view, store)?.writes.reachability))
+pub(crate) fn with_reachability<S, T>(store: &S, mut f: impl FnMut(&ReachabilityChanges) -> Option<T>) -> Option<T> {
+    CURRENT.with_borrow(|view| {
+        let view = for_store(view, store)?;
+        f(&view.writes.reachability).or_else(|| view.previous.iter().rev().find_map(|w| f(&w.reachability)))
+    })
 }
 pub(crate) fn update_reachability(
     f: impl FnOnce(ReachabilityChanges, Option<SortableBlock>) -> (ReachabilityChanges, Option<SortableBlock>),
 ) {
     let (data, tip) = CURRENT.with_borrow_mut(|view| {
-        let writes = &mut view.as_mut().unwrap().writes;
-        (std::mem::take(&mut writes.reachability), writes.selected_tip.take())
+        let view = view.as_mut().unwrap();
+        let tip = view.writes.selected_tip.take().or_else(|| view.previous.iter().rev().find_map(|w| w.selected_tip.clone()));
+        (std::mem::take(&mut view.writes.reachability), tip)
     });
     let (data, tip) = f(data, tip);
     CURRENT.with_borrow_mut(|view| {
@@ -115,4 +129,29 @@ pub(crate) fn update_reachability(
         writes.reachability = data;
         writes.selected_tip = tip;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_tip_survives_intervening_groups_without_accepted_headers() {
+        start([0; 7], 0, 0);
+        let tip = SortableBlock::new(Hash::from(42u64), 11.into());
+        update_reachability(|writes, old| {
+            assert!(old.is_none());
+            (writes, Some(tip.clone()))
+        });
+        let first = detach();
+        assert_eq!(first.selected_tip.as_ref().map(|t| t.hash), Some(tip.hash));
+        invalidate(Hash::from(43u64));
+        let rejected = detach();
+        assert!(rejected.selected_tip.is_none());
+        update_reachability(|changes, old| {
+            assert_eq!(old.as_ref().map(|t| t.hash), Some(tip.hash));
+            (changes, old)
+        });
+        assert_eq!(finish().unwrap().selected_tip.as_ref().map(|t| t.hash), Some(tip.hash));
+    }
 }

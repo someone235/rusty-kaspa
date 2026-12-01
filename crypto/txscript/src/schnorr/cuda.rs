@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-const MIN_CHECKS: usize = 384;
+const MIN_CHECKS: usize = 128;
 const MAX_CHECKS: usize = 32_768;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const PTX: &[u8] = include_bytes!("../../static/cuda-schnorr/kernel.ptx.gz");

@@ -406,9 +406,11 @@ where
     {
         let iter_clone = iter.clone();
         self.cache.insert_many(iter);
+        let mut bin_data = Vec::new();
         for (key, data) in iter_clone {
-            let bin_data = bincode::serialize(&data)?;
-            writer.put(self.build_write_key(key), bin_data)?;
+            bin_data.clear();
+            bincode::serialize_into(&mut bin_data, &data)?;
+            writer.put(self.build_write_key(key), &bin_data)?;
         }
         Ok(())
     }
@@ -423,9 +425,11 @@ where
         TKey: Clone + AsRef<[u8]>,
         TData: Serialize,
     {
+        let mut bin_data = Vec::new();
         for (key, data) in iter {
-            let bin_data = bincode::serialize(&data)?;
-            writer.put(self.build_write_key(key), bin_data)?;
+            bin_data.clear();
+            bincode::serialize_into(&mut bin_data, &data)?;
+            writer.put(self.build_write_key(key), &bin_data)?;
         }
         // We must clear the cache in order to avoid invalidated entries
         self.cache.remove_all();

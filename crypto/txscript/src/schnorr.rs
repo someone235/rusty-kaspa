@@ -58,6 +58,26 @@ struct ParsedCheck<'a> {
 }
 
 impl SchnorrCheck {
+    /// Given an exact standard P2PK input template, check that its Schnorr equation
+    /// has succeeded and the committed budget covers its entire program. The literal
+    /// signature and public-key pushes are unmetered. CHECKSIG charges one sigop
+    /// and pushes one byte on success.
+    pub fn is_cached_standard_p2pk_success(
+        &self,
+        cache: &super::caches::Cache<super::SigCacheKey, bool>,
+        sigop_units: kaspa_consensus_core::mass::ScriptUnits,
+        limit: kaspa_consensus_core::mass::ScriptUnits,
+    ) -> bool {
+        const {
+            assert!(super::MAX_SCRIPT_PUBLIC_KEY_VERSION == 0 && super::STANDARD_SCRIPT_PUB_KEY_MAX_SIZE >= 34);
+            assert!(super::MAX_SCRIPTS_SIZE >= 66 && super::MAX_SCRIPT_ELEMENT_SIZE >= 65);
+            assert!(super::MAX_STACK_SIZE >= 2 && super::MAX_OPS_PER_SCRIPT >= 1);
+        }
+        let mut meter = super::runtime_resource_meter::RuntimeResourceMeter::new_script_units(sigop_units, limit);
+        meter.consume_sig_op_cost(1).is_ok()
+            && meter.charge_newly_pushed_bytes(1).is_ok()
+            && cache.get(&self.cache_key()) == Some(true)
+    }
     fn cache_key(&self) -> super::SigCacheKey {
         super::SigCacheKey {
             signature: super::Signature::Secp256k1(Signature::from_slice(&self.signature).expect("64-byte Schnorr signature")),

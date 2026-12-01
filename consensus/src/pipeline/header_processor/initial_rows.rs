@@ -11,12 +11,13 @@ use kaspa_hashes::{HASH_SIZE, Hash};
 /// normal lookup path after a bounded scan.
 pub(super) struct InitialRows {
     hashes: BlockHashSet,
-    sequence: u64,
+    pub(super) sequence: u64,
+    seen: Box<[u64]>,
 }
 
 impl InitialRows {
     pub(super) fn read(db: &DB) -> Option<Self> {
-        // A raw iterator takes one consistent view across all six ranges. Comparing
+        // A raw iterator takes one consistent view across all table ranges. Comparing
         // sequence numbers on either side includes writers racing its construction.
         let sequence = db.latest_sequence_number();
         let mut hashes = BlockHashSet::default();
@@ -25,6 +26,7 @@ impl InitialRows {
         let stores: &[(&[u8], usize)] = &[
             (&[P::CompressedHeaders as u8], HASH_SIZE),
             (&[P::Headers as u8], HASH_SIZE),
+            (&[P::Statuses as u8], HASH_SIZE),
             (&[P::Ghostdag as u8, 0], HASH_SIZE),
             (&[P::Reachability as u8, SEPARATOR], HASH_SIZE),
             (&[P::ReachabilityTreeChildren as u8, SEPARATOR], HASH_SIZE * 2),
@@ -44,18 +46,24 @@ impl InitialRows {
             }
             iter.status().ok()?;
         }
-        (sequence == db.latest_sequence_number()).then_some(Self { sequence, hashes })
+        (sequence == db.latest_sequence_number()).then(|| Self { sequence, hashes, seen: vec![0; 1 << 14].into_boxed_slice() })
     }
 
     pub(super) fn current(&self, db: &DB) -> bool {
         self.sequence == db.latest_sequence_number()
     }
 
-    // The caller always checks the authoritative block status under the header
-    // view lock. Every hash appended after this scan has a status in the same
-    // atomic batch as its derived records.
-    pub(super) fn absence_sequence(&self, db: &DB, hash: Hash) -> Option<u64> {
-        (self.current(db) && !self.hashes.contains(&hash)).then_some(self.sequence)
+    /// A set bit can represent any earlier receipt with the same prefix. Such a collision
+    /// only restores the authoritative status lookup. A surviving row from before the scan
+    /// or a write outside this header stream disables both absence hints.
+    pub(super) fn receipt(&mut self, db: &DB, hash: Hash, published: u64) -> Option<(u64, bool)> {
+        let bits = u32::from_le_bytes(hash.as_slice()[..4].try_into().unwrap()) as usize;
+        let slot = (bits >> 6) & (self.seen.len() - 1);
+        let mask = 1u64 << (bits & 63);
+        let first = self.seen[slot] & mask == 0;
+        self.seen[slot] |= mask;
+        let sequence = db.latest_sequence_number();
+        (self.sequence.checked_add(published) == Some(sequence) && !self.hashes.contains(&hash)).then_some((sequence, first))
     }
 
     /// A regular RocksDB batch consumes one sequence number per operation. Any
@@ -99,20 +107,44 @@ mod tests {
         }
         let mut rows = InitialRows::read(&db).unwrap();
         for i in 0..6 {
-            assert!(rows.absence_sequence(&db, Hash::from(i as u64)).is_none());
+            assert!(rows.receipt(&db, Hash::from(i as u64), 0).is_none());
         }
-        assert!(rows.absence_sequence(&db, missing).is_some());
+        assert!(rows.receipt(&db, missing, 0).is_some());
         let mut batch = WriteBatch::default();
         batch.put(b"own row", []);
         batch.put(b"second own row", []);
         let count = batch.len();
         db.write(batch).unwrap();
         rows.advance(&db, count);
-        assert!(rows.absence_sequence(&db, missing).is_some());
+        assert!(rows.receipt(&db, missing, 0).is_some());
         db.put(b"untracked", []).unwrap();
         db.put(b"own row", []).unwrap();
         rows.advance(&db, 1);
-        assert!(rows.absence_sequence(&db, missing).is_none());
+        assert!(rows.receipt(&db, missing, 0).is_none());
+    }
+
+    #[test]
+    fn status_hint_covers_previous_rows_receipts_and_unrelated_writers() {
+        let (_life, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let existing = Hash::from_bytes([11; 32]);
+        let mut key = vec![P::Statuses as u8];
+        key.extend_from_slice(existing.as_slice());
+        db.put(key, [0]).unwrap();
+        let mut rows = InitialRows::read(&db).unwrap();
+        let seq = rows.sequence;
+        assert!(rows.receipt(&db, existing, 0).is_none());
+        let fresh = Hash::from_bytes([42; 32]);
+        assert_eq!(rows.receipt(&db, fresh, 0), Some((seq, true)));
+        assert_eq!(rows.receipt(&db, fresh, 0), Some((seq, false)));
+        let collision = Hash::from_bytes({
+            let mut b = fresh.as_bytes();
+            b[31] ^= 1;
+            b
+        });
+        db.put(b"publisher", []).unwrap();
+        assert_eq!(rows.receipt(&db, collision, 1), Some((seq + 1, false)));
+        db.put(b"other writer", []).unwrap();
+        assert_eq!(rows.receipt(&db, Hash::from_bytes([27; 32]), 1), None);
     }
 
     #[test]

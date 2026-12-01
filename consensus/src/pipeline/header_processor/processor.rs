@@ -46,7 +46,10 @@ use parking_lot::{RwLock, RwLockReadGuard};
 use rayon::ThreadPool;
 use rocksdb::{WriteBatch, WriteBatchIterator};
 use std::ops::Range;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use super::super::{MAX_INLINE_BLOCKS, ProcessingCounters};
 use super::{HeaderPow, initial_rows::InitialRows};
@@ -108,10 +111,17 @@ impl HeaderProcessingContext {
 struct HeaderBatchContext {
     sibling: Option<HeaderProcessingContext>,
     absent: Option<(Hash, u64)>,
+    status_absent_at: Option<u64>,
     ancestry: BlockHashMap<(u128, u128)>,
 }
 
 impl HeaderBatchContext {
+    fn record_receipt(&mut self, db: &DB, hash: Hash, initial: Option<&mut InitialRows>, published: u64) {
+        let hint = initial.and_then(|rows| rows.receipt(db, hash, published));
+        self.absent = hint.map(|(sequence, _)| (hash, sequence));
+        self.status_absent_at = hint.and_then(|(sequence, first)| first.then_some(sequence));
+    }
+
     fn absence_sequence(&self, hash: Hash) -> Option<u64> {
         self.absent.filter(|&(candidate, _)| candidate == hash).map(|(_, sequence)| sequence)
     }
@@ -204,7 +214,24 @@ fn order_header_writes(batch: WriteBatch) -> WriteBatch {
     WriteBatch::from_data(&ordered)
 }
 
+/// RocksDB WriteBatch records follow a fixed64 sequence and fixed32 count. The two
+/// producers own disjoint store prefixes and preserve all within-store ordering.
+fn combine_header_writes(headers: WriteBatch, links: WriteBatch) -> WriteBatch {
+    let mut data = Vec::with_capacity(headers.data().len() + links.data().len());
+    data.extend_from_slice(WriteBatch::default().data());
+    assert_eq!(data.len(), 12);
+    let count = u32::try_from(headers.len() + links.len()).unwrap();
+    data[8..].copy_from_slice(&count.to_le_bytes());
+    data.extend_from_slice(&headers.data()[12..]);
+    data.extend_from_slice(&links.data()[12..]);
+    WriteBatch::from_data(&data)
+}
+
+type PreparedHeader = (BlockTask, BlockResultSender, BlockResultSender, Option<HeaderPow>);
+
 pub struct HeaderProcessor {
+    pub(super) validation: HeaderValidator,
+    stream_validation: HeaderValidator,
     // Channels
     receiver: Receiver<BlockProcessingMessage>,
     body_sender: Sender<BlockProcessingMessage>,
@@ -212,6 +239,24 @@ pub struct HeaderProcessor {
     // Thread pool
     pub(super) thread_pool: Arc<ThreadPool>,
 
+    // Pruning lock
+    pruning_lock: SessionLock,
+    proof_import_lock: Arc<RwLock<()>>,
+
+    // Dependency manager
+    task_manager: BlockTaskDependencyManager<Option<HeaderPow>>,
+}
+
+impl std::ops::Deref for HeaderProcessor {
+    type Target = HeaderValidator;
+    fn deref(&self) -> &Self::Target {
+        &self.validation
+    }
+}
+
+/// Store handles and consensus rules used to validate one header.
+#[derive(Clone)]
+pub struct HeaderValidator {
     // Config
     pub(super) genesis: GenesisBlock,
     pub(super) timestamp_deviation_tolerance: u64,
@@ -247,13 +292,6 @@ pub struct HeaderProcessor {
     pub(super) _pruning_point_manager: DbPruningPointManager,
     pub(super) parents_manager: DbParentsManager,
 
-    // Pruning lock
-    pruning_lock: SessionLock,
-    proof_import_lock: Arc<RwLock<()>>,
-
-    // Dependency manager
-    task_manager: BlockTaskDependencyManager<Option<HeaderPow>>,
-
     // Counters
     counters: Arc<ProcessingCounters>,
 }
@@ -270,10 +308,7 @@ impl HeaderProcessor {
         pruning_lock: SessionLock,
         counters: Arc<ProcessingCounters>,
     ) -> Self {
-        Self {
-            receiver,
-            body_sender,
-            thread_pool,
+        let validation = HeaderValidator {
             genesis: params.genesis.clone(),
             db,
 
@@ -298,9 +333,6 @@ impl HeaderProcessor {
             _pruning_point_manager: services.pruning_point_manager.clone(),
             parents_manager: services.parents_manager.clone(),
 
-            task_manager: BlockTaskDependencyManager::new(),
-            pruning_lock,
-            proof_import_lock: services.pruning_proof_manager.header_import_lock.clone(),
             counters,
 
             timestamp_deviation_tolerance: params.timestamp_deviation_tolerance,
@@ -309,6 +341,47 @@ impl HeaderProcessor {
             skip_proof_of_work: params.skip_proof_of_work,
             max_block_level: params.max_block_level,
             block_version: params.block_version(),
+        };
+        // A bulk publisher holds the public store guards across all three stages. The receiver
+        // reads the same caches through these handles and overlays its pending changes. The
+        // private handles are only used inside the guarded scope of publish_while_validating.
+        let mut reader = validation.clone();
+        reader.reachability_store = Arc::new(RwLock::new(storage.reachability_store.read().clone()));
+        reader.relations_store = Arc::new(RwLock::new(storage.relations_store.read().clone()));
+        reader.pruning_point_store = Arc::new(RwLock::new(storage.pruning_point_store.read().clone()));
+        reader.statuses_store = Arc::new(RwLock::new(storage.statuses_store.read().clone()));
+        reader.headers_selected_tip_store = Arc::new(RwLock::new(storage.headers_selected_tip_store.read().clone()));
+        let relations = crate::model::services::relations::MTRelationsService::new(reader.relations_store.clone());
+        let reach = MTReachabilityService::new(reader.reachability_store.clone());
+        reader.reachability_service = reach.clone();
+        reader.ghostdag_manager = DbGhostdagManager::new(
+            params.genesis.hash,
+            params.ghostdag_k(),
+            storage.ghostdag_store.clone(),
+            relations.clone(),
+            storage.headers_store.clone(),
+            reach.clone(),
+        );
+        reader.depth_manager = DbBlockDepthManager::new(
+            params.merge_depth(),
+            params.finality_depth(),
+            params.genesis.hash,
+            storage.depth_store.clone(),
+            reach.clone(),
+            storage.ghostdag_store.clone(),
+            storage.headers_store.clone(),
+        );
+        reader.parents_manager =
+            DbParentsManager::new(params.max_block_level, params.genesis.hash, storage.headers_store.clone(), reach, relations);
+        Self {
+            validation,
+            stream_validation: reader,
+            receiver,
+            body_sender,
+            thread_pool,
+            pruning_lock,
+            proof_import_lock: services.pruning_proof_manager.header_import_lock.clone(),
+            task_manager: BlockTaskDependencyManager::new(),
         }
     }
 
@@ -362,6 +435,39 @@ impl HeaderProcessor {
         kaspa_txscript::start_schnorr_accelerator();
 
         let can_skip_prefetch = initial.as_deref().is_some_and(|rows| rows.current(&self.db));
+        let streaming = can_skip_prefetch && batch.len() >= 192;
+        if streaming {
+            // A pool task can be waiting for a pruning writer. Each job may instead be claimed
+            // by the receiver. A worker that already claimed the job uses only immutable header
+            // data, so it can always finish without any of the guarded stores.
+            let mut jobs = Vec::new();
+            let groups = batch.into_iter().chunks(8);
+            for group in &groups {
+                let pending = Arc::new(parking_lot::Mutex::new(Some(group.collect::<Vec<_>>())));
+                let for_worker = pending.clone();
+                let (sender, done) = crossbeam_channel::bounded(1);
+                let processor = self.clone();
+                self.thread_pool.spawn_fifo(move || {
+                    let group = for_worker.lock().take();
+                    if let Some(group) = group {
+                        let _ = sender.send(processor.prepare_independent_headers(group));
+                    }
+                });
+                jobs.push((pending, done));
+            }
+            for part in &jobs.into_iter().chunks(128) {
+                let messages = part.flat_map(|(pending, done)| {
+                    if let Ok(prepared) = done.try_recv() {
+                        prepared
+                    } else {
+                        let claimed = pending.lock().take();
+                        if let Some(group) = claimed { self.prepare_independent_headers(group) } else { done.recv().unwrap() }
+                    }
+                });
+                self.publish_while_validating(messages, initial.as_deref_mut().unwrap());
+            }
+            return;
+        }
         let groups = batch.into_iter().chunks(8);
         let mut prepared = Vec::new();
         for group in &groups {
@@ -409,25 +515,11 @@ impl HeaderProcessor {
             };
             if prune_guard.is_none() {
                 prune_guard = Some(self.lock_header_view());
-                let stores = [
-                    Arc::as_ptr(&self.headers_store).addr(),
-                    Arc::as_ptr(&self.ghostdag_store).addr(),
-                    Arc::as_ptr(&self.daa_excluded_store).addr(),
-                    Arc::as_ptr(&self.depth_store).addr(),
-                    self.relations_store.data_ptr().addr(),
-                    self.statuses_store.data_ptr().addr(),
-                    self.reachability_store.data_ptr().addr(),
-                ];
-                header_staging::start(
-                    stores,
-                    Arc::as_ptr(&self.block_window_cache_for_difficulty).addr(),
-                    Arc::as_ptr(&self.block_window_cache_for_past_median_time).addr(),
-                );
+                self.start_header_view();
             }
             for (task, block_result, virtual_result, pow) in messages {
                 let hash = task.block().hash();
-                batch_context.absent =
-                    initial.as_deref().and_then(|rows| rows.absence_sequence(&self.db, hash)).map(|seq| (hash, seq));
+                batch_context.record_receipt(&self.db, hash, initial.as_deref_mut(), 0);
                 let res = self.process_locked_header(&task, pow, Some((&mut batch_context, &mut pending)));
                 responses.push((block_result, virtual_result, res));
             }
@@ -440,6 +532,132 @@ impl HeaderProcessor {
             }
         }
         self.flush_headers(&mut pending, &mut responses, initial.as_deref_mut());
+    }
+
+    fn prepare_independent_headers(&self, group: Vec<BlockProcessingMessage>) -> Vec<PreparedHeader> {
+        group
+            .into_iter()
+            .map(|msg| {
+                let BlockProcessingMessage::Process(task, block_result, virtual_result) = msg else { unreachable!() };
+                let header = &task.block().header;
+                let pow = self.check_header_structure_and_time(header).ok().map(|_| self.calculate_pow(header));
+                (task, block_result, virtual_result, pow)
+            })
+            .collect()
+    }
+
+    // Initial sync can overlap validation, encoding, and the ordered RocksDB writer. The public
+    // mutable store guards span the whole window. The validator reads preceding groups through
+    // the staging view even if their cache entries are evicted before reaching RocksDB.
+    fn publish_while_validating(&self, messages: impl Iterator<Item = PreparedHeader>, initial: &mut InitialRows) {
+        let _session = self.lock_header_view();
+        let _pruning_point = self.pruning_point_store.read();
+        let reader = &self.stream_validation;
+        let mut batch_context = HeaderBatchContext::default();
+        let mut pending = Vec::new();
+        let mut responses = Vec::new();
+        let mut parent_count = 0;
+        let mut accepted = 0;
+        let published = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let (ready, started) = crossbeam_channel::bounded(0);
+            let (output, input) = crossbeam_channel::bounded::<(Vec<HeaderProcessingContext>, Arc<HeaderWrites>)>(1);
+            let published = &published;
+            let base_sequence = initial.sequence;
+            scope.spawn(move || self.publish_header_stream(ready, input, published, base_sequence));
+            started.recv().unwrap();
+            reader.start_header_view();
+            let mut send_part = |pending: &mut Vec<HeaderProcessingContext>| {
+                let writes = header_staging::detach();
+                if !pending.is_empty() || !writes.invalid.is_empty() {
+                    accepted += pending.len();
+                    parent_count += pending.iter().map(|ctx| ctx.header.direct_parents().len() as u64).sum::<u64>();
+                    output.send((std::mem::take(pending), writes)).unwrap();
+                }
+            };
+            for (task, block_result, virtual_result, pow) in messages {
+                let hash = task.block().hash();
+                batch_context.record_receipt(&self.db, hash, Some(initial), published.load(Ordering::Acquire));
+                let result = reader.process_locked_header(&task, pow, Some((&mut batch_context, &mut pending)));
+                responses.push((block_result, virtual_result, result));
+                if responses.len() % 160 == 0 {
+                    send_part(&mut pending);
+                }
+            }
+            send_part(&mut pending);
+            drop(header_staging::finish());
+        });
+        initial.advance(&self.db, published.load(Ordering::Acquire) as usize);
+        self.counters.dep_counts.fetch_add(parent_count, Ordering::Relaxed);
+        self.counters.header_counts.fetch_add(accepted as u64, Ordering::Relaxed);
+        for (block, virt, result) in responses {
+            let _ = block.send(result.clone());
+            let _ = virt.send(result);
+        }
+    }
+
+    // Acquire the same store locks in the same order as the individual commit path. Wait for
+    // the disk worker before releasing them. Each group is independently recoverable and all
+    // result senders remain with the receiver until the last group has committed.
+    fn publish_header_stream(
+        &self,
+        ready: Sender<()>,
+        input: Receiver<(Vec<HeaderProcessingContext>, Arc<HeaderWrites>)>,
+        published: &AtomicU64,
+        base_sequence: u64,
+    ) {
+        let reach = self.reachability_store.upgradable_read();
+        let mut hst = self.headers_selected_tip_store.write();
+        let mut tip = hst.get().unwrap();
+        let mut relations = self.relations_store.write();
+        let mut reach_relations = self.reachability_relations_store.write();
+        let mut statuses = self.statuses_store.write();
+        let mut reach = parking_lot::RwLockUpgradableReadGuard::upgrade(reach);
+        std::thread::scope(|publish| {
+            let (disk, link_rows) = crossbeam_channel::bounded::<WriteBatch>(1);
+            let (append, headers) = crossbeam_channel::bounded::<Vec<HeaderProcessingContext>>(1);
+            let (encoded, header_rows) = crossbeam_channel::bounded::<WriteBatch>(1);
+            publish.spawn(move || {
+                for mut group in headers {
+                    let mut batch = WriteBatch::with_capacity_bytes(768 * group.len());
+                    self.append_header_rows(&mut group, true, &mut batch, Some((published, base_sequence)));
+                    encoded.send(order_header_writes(batch)).unwrap();
+                }
+            });
+            publish.spawn(move || {
+                let mut options = rocksdb::WriteOptions::default();
+                options.set_memtable_insert_hint_per_batch(true);
+                for links in link_rows {
+                    let batch = combine_header_writes(header_rows.recv().unwrap(), links);
+                    let count = batch.len();
+                    self.db.write_opt(batch, &options).unwrap();
+                    published.fetch_add(count as u64, Ordering::Release);
+                }
+            });
+            ready.send(()).unwrap();
+            for (contexts, writes) in input {
+                let parents = contexts.iter().map(|ctx| (ctx.hash, ctx.known_direct_parents.clone())).collect::<Vec<_>>();
+                let mut batch = WriteBatch::with_capacity_bytes(768 * contexts.len());
+                append.send(contexts).unwrap();
+                if let Some(next_tip) = &writes.selected_tip
+                    && *next_tip != tip
+                {
+                    tip = next_tip.clone();
+                    hst.set_batch(&mut batch, tip.clone()).unwrap();
+                }
+                HeaderValidator::write_header_links(
+                    &mut batch,
+                    parents.iter().map(|(hash, parents)| (*hash, parents)),
+                    &writes.invalid,
+                    true,
+                    &mut relations,
+                    &mut reach_relations,
+                    &mut statuses,
+                );
+                StagingReachabilityStore::commit_changes(&mut reach, &writes.reachability, &mut batch).unwrap();
+                disk.send(order_header_writes(batch)).unwrap();
+            }
+        });
     }
 
     fn flush_headers(
@@ -553,6 +771,25 @@ impl HeaderProcessor {
         let _guards = self.lock_header_view();
         self.process_locked_header(task, pow, None)
     }
+}
+
+impl HeaderValidator {
+    fn start_header_view(&self) {
+        let stores = [
+            Arc::as_ptr(&self.headers_store).addr(),
+            Arc::as_ptr(&self.ghostdag_store).addr(),
+            Arc::as_ptr(&self.daa_excluded_store).addr(),
+            Arc::as_ptr(&self.depth_store).addr(),
+            self.relations_store.data_ptr().addr(),
+            self.statuses_store.data_ptr().addr(),
+            self.reachability_store.data_ptr().addr(),
+        ];
+        header_staging::start(
+            stores,
+            Arc::as_ptr(&self.block_window_cache_for_difficulty).addr(),
+            Arc::as_ptr(&self.block_window_cache_for_past_median_time).addr(),
+        );
+    }
 
     fn process_locked_header(
         &self,
@@ -561,7 +798,13 @@ impl HeaderProcessor {
         mut batch: Option<(&mut HeaderBatchContext, &mut Vec<HeaderProcessingContext>)>,
     ) -> BlockProcessResult<BlockStatus> {
         let header = &task.block().header;
-        let status_option = self.statuses_store.read().get(header.hash).optional().unwrap();
+        let statuses = self.statuses_store.read();
+        let absent = batch
+            .as_ref()
+            .and_then(|(ctx, _)| ctx.status_absent_at)
+            .is_some_and(|sequence| sequence == self.db.latest_sequence_number());
+        let status_option = if absent { None } else { statuses.get(header.hash).optional().unwrap() };
+        drop(statuses);
 
         match status_option {
             Some(StatusInvalid) => return Err(RuleError::KnownInvalid),
@@ -756,32 +999,38 @@ impl HeaderProcessor {
         }
     }
 
-    fn commit_headers(&self, contexts: &mut [HeaderProcessingContext], staged: Option<HeaderWrites>) -> usize {
-        let ordered = staged.is_some();
-        let mut batch = WriteBatch::with_capacity_bytes(1024 * contexts.len());
-
+    fn append_header_rows(
+        &self,
+        contexts: &mut [HeaderProcessingContext],
+        ordered: bool,
+        batch: &mut WriteBatch,
+        stream: Option<(&AtomicU64, u64)>,
+    ) {
         // Publish append-only data first. Each hash is unique in this group.
-        for ctx in &mut *contexts {
+        for ctx in contexts {
             // insert_batch checks both the current and legacy header tables. An ordinary
             // block with no status and no stored header has no derived rows: ordinary
             // writes are atomic and proof import always stores the header before its rows.
-            if ctx.absent_at.is_some_and(|seq| seq == self.db.latest_sequence_number()) {
-                self.headers_store.write_batch(&mut batch, ctx.hash, ctx.header.clone(), ctx.block_level).unwrap();
+            if ctx.absent_at.is_some_and(|sequence| {
+                let expected = stream.map_or(Some(sequence), |(published, base)| base.checked_add(published.load(Ordering::Acquire)));
+                expected == Some(self.db.latest_sequence_number())
+            }) {
+                self.headers_store.write_batch(batch, ctx.hash, ctx.header.clone(), ctx.block_level).unwrap();
             } else {
-                self.headers_store.insert_batch(&mut batch, ctx.hash, ctx.header.clone(), ctx.block_level).unwrap();
+                self.headers_store.insert_batch(batch, ctx.hash, ctx.header.clone(), ctx.block_level).unwrap();
             }
             let gd = ctx.ghostdag_data.as_ref().unwrap();
             let non_daa = Arc::new(ctx.mergeset_non_daa.take().unwrap());
             let depth = ctx.merge_depth_root.unwrap();
             let finality = ctx.finality_point.unwrap();
             if ordered && ctx.hash != ORIGIN {
-                self.ghostdag_store.update_batch(&mut batch, ctx.hash, gd).unwrap();
-                self.daa_excluded_store.set_batch(&mut batch, ctx.hash, non_daa).unwrap();
-                self.depth_store.set_batch(&mut batch, ctx.hash, depth, finality).unwrap();
+                self.ghostdag_store.update_batch(batch, ctx.hash, gd).unwrap();
+                self.daa_excluded_store.set_batch(batch, ctx.hash, non_daa).unwrap();
+                self.depth_store.set_batch(batch, ctx.hash, depth, finality).unwrap();
             } else {
-                self.ghostdag_store.insert_batch(&mut batch, ctx.hash, gd).unwrap();
-                self.daa_excluded_store.insert_batch(&mut batch, ctx.hash, non_daa).unwrap();
-                self.depth_store.insert_batch(&mut batch, ctx.hash, depth, finality).unwrap();
+                self.ghostdag_store.insert_batch(batch, ctx.hash, gd).unwrap();
+                self.daa_excluded_store.insert_batch(batch, ctx.hash, non_daa).unwrap();
+                self.depth_store.insert_batch(batch, ctx.hash, depth, finality).unwrap();
             }
             if let Some(window) = ctx.block_window_for_difficulty.take() {
                 self.block_window_cache_for_difficulty.insert(ctx.hash, window);
@@ -790,6 +1039,37 @@ impl HeaderProcessor {
                 self.block_window_cache_for_past_median_time.insert(ctx.hash, window);
             }
         }
+    }
+
+    fn write_header_links<'a>(
+        batch: &mut WriteBatch,
+        parents: impl Iterator<Item = (Hash, &'a BlockHashes)>,
+        invalid: &BlockHashSet,
+        ordered: bool,
+        relations: &mut DbRelationsStore,
+        reachability_relations: &mut DbRelationsStore,
+        statuses: &mut DbStatusesStore,
+    ) {
+        for (hash, parents) in parents {
+            for store in [&mut *relations, &mut *reachability_relations] {
+                if ordered && hash != ORIGIN {
+                    store.insert_fresh_with_writer(BatchDbWriter::new(batch), hash, parents.clone()).unwrap();
+                } else {
+                    store.insert_batch(batch, hash, parents.clone()).unwrap();
+                }
+            }
+            statuses.set_batch(batch, hash, StatusHeaderOnly).unwrap();
+        }
+        for &hash in invalid {
+            statuses.set_batch(batch, hash, StatusInvalid).unwrap();
+        }
+    }
+
+    fn commit_headers(&self, contexts: &mut [HeaderProcessingContext], staged: Option<HeaderWrites>) -> usize {
+        let ordered = staged.is_some();
+        let mut batch = WriteBatch::with_capacity_bytes(1024 * contexts.len());
+
+        self.append_header_rows(contexts, ordered, &mut batch, None);
 
         let HeaderWrites { reachability, selected_tip, invalid } = staged.unwrap_or_default();
         let mut staging = StagingReachabilityStore::with_changes(self.reachability_store.upgradable_read(), reachability);
@@ -808,23 +1088,15 @@ impl HeaderProcessor {
         let mut relations_write = self.relations_store.write();
         let mut reachability_relations_write = self.reachability_relations_store.write();
         let mut statuses_write = self.statuses_store.write();
-        for ctx in &*contexts {
-            if ordered && ctx.hash != ORIGIN {
-                relations_write
-                    .insert_fresh_with_writer(BatchDbWriter::new(&mut batch), ctx.hash, ctx.known_direct_parents.clone())
-                    .unwrap();
-                reachability_relations_write
-                    .insert_fresh_with_writer(BatchDbWriter::new(&mut batch), ctx.hash, ctx.known_direct_parents.clone())
-                    .unwrap();
-            } else {
-                relations_write.insert_batch(&mut batch, ctx.hash, ctx.known_direct_parents.clone()).unwrap();
-                reachability_relations_write.insert_batch(&mut batch, ctx.hash, ctx.known_direct_parents.clone()).unwrap();
-            }
-            statuses_write.set_batch(&mut batch, ctx.hash, StatusHeaderOnly).unwrap();
-        }
-        for hash in invalid {
-            statuses_write.set_batch(&mut batch, hash, StatusInvalid).unwrap();
-        }
+        Self::write_header_links(
+            &mut batch,
+            contexts.iter().map(|ctx| (ctx.hash, &ctx.known_direct_parents)),
+            &invalid,
+            ordered,
+            &mut relations_write,
+            &mut reachability_relations_write,
+            &mut statuses_write,
+        );
         let reachability_write = staging.commit(&mut batch).unwrap();
         let written = batch.len();
         if ordered {
@@ -864,7 +1136,9 @@ impl HeaderProcessor {
         drop(statuses_write);
         drop(relations_write);
     }
+}
 
+impl HeaderProcessor {
     pub fn process_genesis(&self) {
         // Init headers selected tip and selected chain stores
         let mut batch = WriteBatch::default();
@@ -933,6 +1207,25 @@ mod tests {
         assert_eq!(batch.is_ancestor(c, c), Some(true));
         assert_eq!(batch.is_ancestor(outside, d), None);
         assert_eq!(batch.is_ancestor(d, outside), None);
+    }
+
+    #[test]
+    fn combined_header_tables_match_an_atomic_write_batch() {
+        use rocksdb::WriteBatch;
+        let mut headers = WriteBatch::default();
+        let mut links = WriteBatch::default();
+        let mut expected = WriteBatch::default();
+        for batch in [&mut headers, &mut expected] {
+            batch.put(b"header", vec![37; 150]);
+            batch.put(b"header", b"latest");
+        }
+        for batch in [&mut links, &mut expected] {
+            batch.put(b"relation", b"");
+            batch.delete(b"relation");
+        }
+        let actual = super::combine_header_writes(headers, links);
+        assert_eq!(actual.data(), expected.data());
+        assert_eq!(super::combine_header_writes(WriteBatch::default(), actual).data(), expected.data());
     }
 
     #[test]
@@ -1021,7 +1314,11 @@ mod tests {
         let config = ConfigBuilder::new(SIMNET_PARAMS).build();
         let reference = TestConsensus::new(&config);
         let handles = reference.init();
-        let candidate = TestConsensus::new(&config);
+        // Force the streaming validator to read through its pending reachability overlay.
+        let mut candidate_config = config.clone();
+        candidate_config.ram_scale = 0.00002;
+        candidate_config.perf.block_processors_num_threads = 1;
+        let candidate = TestConsensus::new(&candidate_config);
         let mut futures = Vec::new();
         let mut previous = [config.genesis.hash; 3];
         let mut hashes = vec![config.genesis.hash];
@@ -1067,7 +1364,8 @@ mod tests {
         let sibling = consensus.build_header_with_parents(1.into(), vec![config.genesis.hash]);
         let mut results = Vec::new();
         // Queue the whole batch before starting the workers so it takes the ordered header path.
-        for id in 1..=24u64 {
+        // The later invalid parent crosses a streamed publication boundary.
+        for id in 1..=208u64 {
             let mut header = sibling.clone();
             header.hash = id.into();
             match id {
@@ -1075,7 +1373,7 @@ mod tests {
                 3 => header.timestamp -= 1, // equal to the parent median
                 5 => header.daa_score += 1,
                 6 => header.bits -= 1,
-                7 => header.parents_by_level.set_direct_parents(vec![2.into()]),
+                7 | 190 => header.parents_by_level.set_direct_parents(vec![2.into()]),
                 _ => {}
             }
             let pow = kaspa_pow::State::new(&header);
@@ -1092,7 +1390,7 @@ mod tests {
                     4 => matches!(result, Err(RuleError::InvalidPoW)),
                     5 => matches!(result, Err(RuleError::UnexpectedHeaderDaaScore(..))),
                     6 => matches!(result, Err(RuleError::UnexpectedDifficulty(..))),
-                    7 => matches!(result, Err(RuleError::InvalidParent(_))),
+                    7 | 190 => matches!(result, Err(RuleError::InvalidParent(_))),
                     _ => matches!(result, Ok(StatusHeaderOnly)),
                 };
                 assert!(expected, "header {id} produced {result:?}");

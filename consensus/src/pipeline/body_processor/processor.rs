@@ -76,6 +76,9 @@ pub struct BlockBodyProcessor {
     pub(super) block_transactions_store: Arc<DbBlockTransactionsStore>,
     pub(super) body_tips_store: Arc<RwLock<DbTipsStore>>,
 
+    #[cfg(feature = "cuda-schnorr")]
+    pub(super) virtual_stores: Arc<RwLock<crate::model::stores::virtual_state::VirtualStores>>,
+
     // Managers and services
     pub(super) _reachability_service: MTReachabilityService<DbReachabilityStore>,
     pub(super) coinbase_manager: CoinbaseManager,
@@ -128,6 +131,8 @@ impl BlockBodyProcessor {
             block_transactions_store: storage.block_transactions_store.clone(),
             body_tips_store: storage.body_tips_store.clone(),
 
+            #[cfg(feature = "cuda-schnorr")]
+            virtual_stores: storage.virtual_stores.clone(),
             _reachability_service: services.reachability_service.clone(),
             coinbase_manager: services.coinbase_manager.clone(),
             mass_calculator: services.mass_calculator.clone(),

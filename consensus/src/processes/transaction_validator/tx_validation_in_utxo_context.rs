@@ -47,12 +47,35 @@ impl TransactionValidator {
         mass_and_feerate_threshold: Option<(u64, f64)>,
         seq_commit_accessor: Option<&dyn SeqCommitAccessor>,
     ) -> TxResult<u64> {
+        self.validate_populated_transaction_with_mass(
+            tx,
+            pov_daa_score,
+            block_daa_score,
+            flags,
+            mass_and_feerate_threshold,
+            seq_commit_accessor,
+        )
+        .map(|(fee, _)| fee)
+    }
+
+    /// Also return the storage mass actually checked. Replay can bind speculative
+    /// validation to that value without cloning all the transaction's inputs and outputs.
+    pub(crate) fn validate_populated_transaction_with_mass(
+        &self,
+        tx: &(impl VerifiableTransaction + Sync),
+        pov_daa_score: u64,
+        block_daa_score: u64,
+        flags: TxValidationFlags,
+        mass_and_feerate_threshold: Option<(u64, f64)>,
+        seq_commit_accessor: Option<&dyn SeqCommitAccessor>,
+    ) -> TxResult<(u64, u64)> {
         self.check_transaction_coinbase_maturity(tx, pov_daa_score)?;
         let total_in = self.check_transaction_input_amounts(tx)?;
         let total_out = Self::check_transaction_output_values(tx, total_in)?;
         let fee = total_in - total_out;
+        let storage_mass = tx.tx().storage_mass();
         if flags != TxValidationFlags::SkipMassCheck {
-            self.check_mass_commitment(tx)?;
+            self.check_mass_commitment(tx, storage_mass)?;
         }
         Self::check_sequence_lock(tx, pov_daa_score)?;
 
@@ -67,7 +90,7 @@ impl TransactionValidator {
             }
             TxValidationFlags::SkipScriptChecks => {}
         }
-        Ok(fee)
+        Ok((fee, storage_mass))
     }
 
     fn check_feerate_threshold(fee: u64, mass_and_feerate_threshold: Option<(u64, f64)>) -> TxResult<()> {
@@ -127,10 +150,9 @@ impl TransactionValidator {
         Ok(total_out)
     }
 
-    fn check_mass_commitment(&self, tx: &impl VerifiableTransaction) -> TxResult<()> {
+    fn check_mass_commitment(&self, tx: &impl VerifiableTransaction, committed_contextual_mass: u64) -> TxResult<()> {
         let calculated_contextual_mass =
             self.mass_calculator.calc_contextual_masses(tx).ok_or(TxRuleError::MassIncomputable)?.storage_mass;
-        let committed_contextual_mass = tx.tx().storage_mass();
         if committed_contextual_mass != calculated_contextual_mass {
             return Err(TxRuleError::WrongMass(calculated_contextual_mass, committed_contextual_mass));
         }
@@ -535,23 +557,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn check_signature_test() {
-        let mut params = MAINNET_PARAMS.clone();
-        params.max_tx_inputs = 10;
-        params.max_tx_outputs = 15;
-        let counters = std::sync::Arc::new(kaspa_txscript::caches::TxScriptCacheCounters::default());
-        let tv = TransactionValidator::new_for_tests(
-            params.max_tx_inputs,
-            params.max_tx_outputs,
-            params.max_signature_script_len,
-            params.max_script_public_key_len,
-            params.coinbase_payload_script_public_key_max_len,
-            params.coinbase_maturity(),
-            params.ghostdag_k(),
-            counters.clone(),
-        );
-
+    fn valid_p2pk_spend() -> (Transaction, UtxoEntry) {
         let prev_tx_id = TransactionId::from_str("746915c8dfc5e1550eacbe1d87625a105750cf1a65aaddd1baa60f8bcf7e953c").unwrap();
 
         let mut bytes = [0u8; 66];
@@ -588,16 +594,124 @@ mod tests {
             vec![],
         );
 
-        let populated_tx = PopulatedTransaction::new(
-            &tx,
-            vec![UtxoEntry {
-                amount: 20879456551,
-                script_public_key: ScriptPublicKey::new(0, script_pub_key_1),
-                block_daa_score: 32022768,
-                is_coinbase: false,
-                covenant_id: None,
-            }],
+        let entry = UtxoEntry {
+            amount: 20879456551,
+            script_public_key: ScriptPublicKey::new(0, script_pub_key_1),
+            block_daa_score: 32022768,
+            is_coinbase: false,
+            covenant_id: None,
+        };
+        (tx, entry)
+    }
+
+    #[cfg(feature = "cuda-schnorr")]
+    #[test]
+    fn verified_p2pk_body_checks_exact_inputs_templates_and_unit_budget() {
+        let params = &MAINNET_PARAMS;
+        let tv = TransactionValidator::new_for_tests(
+            params.max_tx_inputs,
+            params.max_tx_outputs,
+            params.max_signature_script_len,
+            params.max_script_public_key_len,
+            params.coinbase_payload_script_public_key_max_len,
+            params.coinbase_maturity(),
+            params.ghostdag_k(),
+            Default::default(),
         );
+        let (tx, entry) = valid_p2pk_spend();
+        // Seeding the ordinary VM cache permits this test to exercise receipt publication on CPU-only hosts too.
+        assert!(tv.preverify_p2pk_signature(&tx, &entry));
+        let check = TransactionValidator::p2pk_check(&tx, &entry).unwrap();
+        let populated = PopulatedTransaction::new(&tx, vec![entry.clone()]);
+        let reused = kaspa_consensus_core::hashing::sighash::SigHashReusedValuesUnsync::new();
+        for (cost, budget) in [(100, 99), (100, 100), (100, 101), (u64::MAX, u64::MAX)] {
+            let mut engine = kaspa_txscript::TxScriptEngine::from_transaction_input_with_script_units_limit(
+                &populated,
+                &tx.inputs[0],
+                0,
+                &entry,
+                EngineCtx::new(&tv.sig_cache).with_reused(&reused),
+                EngineFlags { sigop_script_units: cost.into() },
+                budget.into(),
+            );
+            assert_eq!(check.is_cached_standard_p2pk_success(&tv.sig_cache, cost.into(), budget.into()), engine.execute().is_ok());
+        }
+
+        let body = std::sync::Arc::new(vec![tx.clone(), tx.clone(), tx.clone()]);
+        let hints = vec![(1, entry.clone()), (2, entry.clone())];
+        let entries = vec![Some(entry.clone()); 2];
+        tv.preverify_body_scripts(&[(body.clone(), hints.clone())]);
+        assert!(tv.body_scripts_checked(&body, &entries));
+        let independent = std::sync::Arc::new(body.as_ref().clone());
+        assert!(!tv.body_scripts_checked(&independent, &entries));
+        tv.preverify_body_scripts(&[(independent.clone(), vec![hints[1].clone(), hints[0].clone()])]);
+        assert!(!tv.body_scripts_checked(&independent, &entries));
+        tv.preverify_body_scripts(&[(independent.clone(), vec![hints[0].clone(), hints[0].clone()])]);
+        assert!(!tv.body_scripts_checked(&independent, &entries));
+        assert!(!tv.body_scripts_checked(&body, &entries[..1]));
+        assert!(!tv.body_scripts_checked(&body, &[None, Some(entry.clone())]));
+        let mut wrong = entry.clone();
+        wrong.amount -= 1;
+        assert!(!tv.body_scripts_checked(&body, &[Some(entry.clone()), Some(wrong)]));
+        let key = entry.script_public_key.script();
+        let mut changed = key.to_vec();
+        changed[15] ^= 1;
+        for spk in [
+            ScriptPublicKey::new(1, SmallVec::from_slice(key)),
+            ScriptPublicKey::new(0, SmallVec::from(changed)),
+            ScriptPublicKey::new(0, SmallVec::from_slice(&[0x51])),
+        ] {
+            let mut wrong = entry.clone();
+            wrong.script_public_key = spk;
+            assert!(!tv.body_scripts_checked(&body, &[Some(wrong), Some(entry.clone())]));
+        }
+        for pos in [0, 1, 65] {
+            let mut altered = tx.clone();
+            altered.inputs[0].signature_script[pos] ^= 0xff;
+            let altered = std::sync::Arc::new(vec![tx.clone(), altered, tx.clone()]);
+            tv.preverify_body_scripts(&[(altered.clone(), hints.clone())]);
+            assert!(!tv.body_scripts_checked(&altered, &entries));
+        }
+        let mut expensive = tv.clone();
+        expensive.mass_per_sig_op = 1100;
+        assert!(!expensive.body_scripts_checked(&body, &entries));
+        let other = std::sync::Arc::new(body.as_ref().clone());
+        assert!(!expensive.preverify_p2pk_signature(&tx, &entry));
+        expensive.preverify_body_scripts(&[(other.clone(), hints.clone())]);
+        assert!(!expensive.body_scripts_checked(&other, &entries));
+        expensive.mass_per_sig_op = u64::MAX;
+        expensive.preverify_body_scripts(&[(other.clone(), hints)]);
+        assert!(!expensive.body_scripts_checked(&other, &entries));
+        // UTXO maturity is not part of the script proof, and remains independently enforced.
+        let mut immature = entry.clone();
+        immature.is_coinbase = true;
+        assert!(tv.body_scripts_checked(&body, &[Some(immature.clone()), Some(entry)]));
+        let populated = PopulatedTransaction::new(&tx, vec![immature]);
+        assert!(matches!(
+            tv.validate_populated_transaction_and_get_fee(&populated, 0, 0, TxValidationFlags::SkipScriptChecks, None, None),
+            Err(TxRuleError::ImmatureCoinbaseSpend(..))
+        ));
+    }
+
+    #[test]
+    fn check_signature_test() {
+        let mut params = MAINNET_PARAMS.clone();
+        params.max_tx_inputs = 10;
+        params.max_tx_outputs = 15;
+        let counters = std::sync::Arc::new(kaspa_txscript::caches::TxScriptCacheCounters::default());
+        let tv = TransactionValidator::new_for_tests(
+            params.max_tx_inputs,
+            params.max_tx_outputs,
+            params.max_signature_script_len,
+            params.max_script_public_key_len,
+            params.coinbase_payload_script_public_key_max_len,
+            params.coinbase_maturity(),
+            params.ghostdag_k(),
+            counters.clone(),
+        );
+
+        let (tx, entry) = valid_p2pk_spend();
+        let populated_tx = PopulatedTransaction::new(&tx, vec![entry]);
 
         let flags = Default::default();
         let mut wrong_entry = populated_tx.entries[0].clone();

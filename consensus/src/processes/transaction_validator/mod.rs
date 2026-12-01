@@ -1,3 +1,5 @@
+#[cfg(feature = "cuda-schnorr")]
+mod checked_scripts;
 pub mod errors;
 pub mod tx_validation_in_header_context;
 pub mod tx_validation_in_isolation;
@@ -12,7 +14,7 @@ use kaspa_txscript::{
 use kaspa_consensus_core::{KType, mass::MassCalculator};
 
 // The accelerator can prepare multiple incoming body batches ahead of virtual validation.
-const SIGNATURE_CACHE_ENTRIES: u64 = if cfg!(feature = "cuda-schnorr") { 32_768 } else { 10_000 };
+const SIGNATURE_CACHE_ENTRIES: u64 = if cfg!(feature = "cuda-schnorr") { 65_536 } else { 10_000 };
 
 #[derive(Clone)]
 pub struct TransactionValidator {
@@ -25,6 +27,8 @@ pub struct TransactionValidator {
     ghostdag_k: KType,
     sig_cache: Cache<SigCacheKey, bool>,
     mass_per_sig_op: u64,
+    #[cfg(feature = "cuda-schnorr")]
+    checked_scripts: Arc<parking_lot::RwLock<checked_scripts::RecentScripts>>,
 
     pub(crate) mass_calculator: MassCalculator,
 }
@@ -52,6 +56,8 @@ impl TransactionValidator {
             coinbase_maturity,
             ghostdag_k,
             sig_cache: Cache::with_counters(SIGNATURE_CACHE_ENTRIES, counters),
+            #[cfg(feature = "cuda-schnorr")]
+            checked_scripts: Default::default(),
             mass_calculator,
             mass_per_sig_op,
         }
@@ -76,6 +82,8 @@ impl TransactionValidator {
             coinbase_maturity,
             ghostdag_k,
             sig_cache: Cache::with_counters(SIGNATURE_CACHE_ENTRIES, counters),
+            #[cfg(feature = "cuda-schnorr")]
+            checked_scripts: Default::default(),
             mass_calculator: MassCalculator::new(0, 0, 0),
             mass_per_sig_op: 0,
         }

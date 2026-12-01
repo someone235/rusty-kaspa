@@ -99,6 +99,10 @@ impl DbUtxoSetStore {
         Self { db: Arc::clone(&db), access: CachedDbAccess::new(db, cache_policy, prefix.clone()), prefix }
     }
 
+    #[cfg(feature = "cuda-schnorr")]
+    pub(crate) fn cached(&self, outpoint: TransactionOutpoint) -> Option<Arc<UtxoEntry>> {
+        self.access.read_from_cache(outpoint.into())
+    }
     pub fn clone_with_new_cache(&self, cache_policy: CachePolicy) -> Self {
         Self::new(Arc::clone(&self.db), cache_policy, self.prefix.clone())
     }

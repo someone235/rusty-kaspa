@@ -1,4 +1,4 @@
-use super::{HeaderProcessingContext, HeaderProcessor};
+use super::{HeaderProcessingContext, HeaderProcessor, HeaderValidator};
 use crate::errors::{BlockProcessResult, RuleError, TwoDimVecDisplay};
 use crate::model::services::reachability::ReachabilityService;
 use crate::processes::window::WindowManager;
@@ -7,6 +7,24 @@ use kaspa_hashes::Hash;
 use std::collections::HashSet;
 
 impl HeaderProcessor {
+    pub fn post_pow_validation(&self, ctx: &mut HeaderProcessingContext, header: &Header) -> BlockProcessResult<()> {
+        self.validation.post_pow_validation(ctx, header)
+    }
+    pub fn check_median_timestamp(&self, ctx: &mut HeaderProcessingContext, header: &Header) -> BlockProcessResult<()> {
+        self.validation.check_median_timestamp(ctx, header)
+    }
+    pub fn check_mergeset_size_limit(&self, ctx: &mut HeaderProcessingContext) -> BlockProcessResult<()> {
+        self.validation.check_mergeset_size_limit(ctx)
+    }
+    pub fn check_indirect_parents(&self, ctx: &mut HeaderProcessingContext, header: &Header) -> BlockProcessResult<()> {
+        self.validation.check_indirect_parents(ctx, header)
+    }
+    pub fn check_bounded_merge_depth(&self, ctx: &mut HeaderProcessingContext) -> BlockProcessResult<()> {
+        self.validation.check_bounded_merge_depth(ctx)
+    }
+}
+
+impl HeaderValidator {
     pub fn post_pow_validation(&self, ctx: &mut HeaderProcessingContext, header: &Header) -> BlockProcessResult<()> {
         self.check_blue_score(ctx, header)?;
         self.check_blue_work(ctx, header)?;
