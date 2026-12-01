@@ -275,6 +275,10 @@ impl<T: Default> BlockTaskDependencyManager<T> {
         next_tasks
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.pending.lock().is_empty()
+    }
+
     /// Wait until all pending tasks are completed and workers are idle.
     pub fn wait_for_idle(&self) {
         let mut pending = self.pending.lock();

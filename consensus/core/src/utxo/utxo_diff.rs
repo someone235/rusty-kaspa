@@ -102,19 +102,8 @@ impl UtxoDiff {
             return Err(UtxoAlgebraError::DuplicateAddPoint(offending_outpoint));
         }
 
-        let mut intersection = UtxoCollection::default();
-
-        // If does not exist neither in `add` nor in `remove` - add to `remove`
-        intersection_with_remainder_having_daa_score_in_place(other.removed(), &self.add, &mut intersection, &mut self.remove);
-        // If already exists in `add` with the same DAA score - remove from `add`
-        self.add.remove_collection(&intersection);
-
-        intersection.clear();
-
-        // If does not exist neither in `add` nor in `remove`, or exists in `remove' with different DAA score - add to 'add'
-        intersection_with_remainder_having_daa_score_in_place(other.added(), &self.remove, &mut intersection, &mut self.add);
-        // If already exists in `remove` with the same DAA score - remove from `remove`
-        self.remove.remove_collection(&intersection);
+        cancel_or_insert(other.removed(), &mut self.add, &mut self.remove);
+        cancel_or_insert(other.added(), &mut self.remove, &mut self.add);
 
         Ok(())
     }

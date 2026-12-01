@@ -10,6 +10,10 @@ use rocksdb::{Direction, IterateBounds, IteratorMode, ReadOptions};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::hash_map::RandomState, error::Error, hash::BuildHasher, marker::PhantomData, ops::RangeInclusive, sync::Arc};
 
+thread_local! {
+    static WRITE_BUFFER: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 /// A concurrent DB store access with typed caching.
 ///
 /// # Versioned stores
@@ -331,10 +335,18 @@ where
         TKey: Clone + AsRef<[u8]>,
         TData: Serialize,
     {
-        let bin_data = bincode::serialize(&data)?;
-        self.cache.insert(key.clone(), data);
-        writer.put(self.build_write_key(key), bin_data)?;
-        Ok(())
+        WRITE_BUFFER.with(|slot| {
+            let mut bytes = slot.take();
+            bytes.clear();
+            bincode::serialize_into(&mut bytes, &data)?;
+            self.cache.insert(key.clone(), data);
+            writer.put(self.build_write_key(key), &bytes)?;
+            // Reuse the common small buffers without retaining large block bodies per worker.
+            if bytes.capacity() <= 64 * 1024 {
+                slot.set(bytes);
+            }
+            Ok(())
+        })
     }
 
     pub fn write_many(

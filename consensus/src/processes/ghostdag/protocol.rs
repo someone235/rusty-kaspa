@@ -124,6 +124,10 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
     ///
     /// For further details see the article <https://eprint.iacr.org/2018/104.pdf>
     pub fn ghostdag(&self, parents: &[Hash]) -> GhostdagData {
+        self.ghostdag_with_ancestry(parents, &|a, b| self.reachability_service.is_dag_ancestor_of(a, b))
+    }
+
+    pub(crate) fn ghostdag_with_ancestry(&self, parents: &[Hash], ancestor: &impl Fn(Hash, Hash) -> bool) -> GhostdagData {
         assert!(!parents.is_empty(), "genesis must be added via a call to init");
 
         // Run the GHOSTDAG parent selection algorithm
@@ -135,13 +139,18 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         }
         let k = self.k;
         // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
-        let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
+        let ordered_mergeset = self.sort_blocks(super::mergeset::unordered_mergeset_with_ancestry(
+            &self.relations_store,
+            selected_parent,
+            parents,
+            ancestor,
+        ));
         // The selected parent is already blue. Only candidates in this mergeset can add to the blue list.
         let additional_blues = KType::try_from(ordered_mergeset.len()).unwrap_or(k).min(k);
         let mut new_block_data = GhostdagData::new_with_selected_parent(selected_parent, additional_blues);
 
         for blue_candidate in ordered_mergeset.iter().cloned() {
-            let coloring = self.check_blue_candidate(&new_block_data, blue_candidate, k);
+            let coloring = self.check_blue_candidate(&new_block_data, blue_candidate, k, ancestor);
 
             if let ColoringOutput::Blue(blue_anticone_size, blues_anticone_sizes) = coloring {
                 // No k-cluster violation found, we can now set the candidate block as blue
@@ -174,27 +183,20 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         candidate_blues_anticone_sizes: &mut BlockHashMap<KType>,
         candidate_blue_anticone_size: &mut KType,
         k: KType,
+        ancestor: &impl Fn(Hash, Hash) -> bool,
     ) -> ColoringState {
-        // If blue_candidate is in the future of chain_block, it means
-        // that all remaining blues are in the past of chain_block and thus
-        // in the past of blue_candidate. In this case we know for sure that
-        // the anticone of blue_candidate will not exceed K, and we can mark
-        // it as blue.
-        //
-        // The new block is always in the future of blue_candidate, so there's
-        // no point in checking it.
-
-        // We check if chain_block is not the new block by checking if it has a hash.
         if let Some(hash) = chain_block.hash
-            && self.reachability_service.is_dag_ancestor_of(hash, blue_candidate)
+            && ancestor(hash, blue_candidate)
         {
             return ColoringState::Blue;
         }
 
-        // Iterate over blue peers and check for k-cluster violations
+        // If the selected parent is an ancestor of the candidate, all its blue past is
+        // already in the candidate's past. Finish this mergeset and then stop the walk.
+        let mut reached_candidate_past = false;
         for &peer in chain_block.data.mergeset_blues.iter() {
-            // Skip blocks that are in the past of blue_candidate (since they are not in its anticone)
-            if self.reachability_service.is_dag_ancestor_of(peer, blue_candidate) {
+            if ancestor(peer, blue_candidate) {
+                reached_candidate_past |= peer == chain_block.data.selected_parent;
                 continue;
             }
 
@@ -223,36 +225,43 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
             assert!(peer_blue_anticone_size <= k, "found blue anticone larger than K");
         }
 
-        ColoringState::Pending
+        if reached_candidate_past { ColoringState::Blue } else { ColoringState::Pending }
     }
 
     /// Returns the blue anticone size of `block` from the worldview of `context`.
     /// Expects `block` to be in the blue set of `context`
     fn blue_anticone_size(&self, block: Hash, context: &GhostdagData) -> KType {
-        let mut current_blues_anticone_sizes = HashKTypeMap::clone(&context.blues_anticone_sizes);
+        if let Some(size) = context.blues_anticone_sizes.get(&block) {
+            return *size;
+        }
         let mut current_selected_parent = context.selected_parent;
         loop {
-            if let Some(size) = current_blues_anticone_sizes.get(&block) {
-                return *size;
-            }
-
             if current_selected_parent == self.genesis_hash || current_selected_parent == blockhash::ORIGIN {
                 panic!("block {block} is not in blue set of the given context");
             }
 
-            current_blues_anticone_sizes = self.ghostdag_store.get_blues_anticone_sizes(current_selected_parent).unwrap();
-            current_selected_parent = self.ghostdag_store.get_selected_parent(current_selected_parent).unwrap();
+            let data = self.ghostdag_store.get_data(current_selected_parent).unwrap();
+            if let Some(size) = data.blues_anticone_sizes.get(&block) {
+                return *size;
+            }
+            current_selected_parent = data.selected_parent;
         }
     }
 
-    fn check_blue_candidate(&self, new_block_data: &GhostdagData, blue_candidate: Hash, k: KType) -> ColoringOutput {
+    fn check_blue_candidate(
+        &self,
+        new_block_data: &GhostdagData,
+        blue_candidate: Hash,
+        k: KType,
+        ancestor: &impl Fn(Hash, Hash) -> bool,
+    ) -> ColoringOutput {
         // The maximum length of new_block_data.mergeset_blues can be K+1 because
         // it contains the selected parent.
         if new_block_data.mergeset_blues.len() as KType == k + 1 {
             return ColoringOutput::Red;
         }
 
-        let mut candidate_blues_anticone_sizes: BlockHashMap<KType> = BlockHashMap::with_capacity(k as usize);
+        let mut candidate_blues_anticone_sizes: BlockHashMap<KType> = BlockHashMap::new();
         // Iterate over all blocks in the blue past of the new block that are not in the past
         // of blue_candidate, and check for each one of them if blue_candidate potentially
         // enlarges their blue anticone to be over K, or that they enlarge the blue anticone
@@ -268,6 +277,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
                 &mut candidate_blues_anticone_sizes,
                 &mut candidate_blue_anticone_size,
                 k,
+                ancestor,
             );
 
             match state {

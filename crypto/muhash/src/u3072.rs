@@ -74,6 +74,13 @@ impl U3072 {
         res
     }
 
+    #[inline]
+    pub(super) fn reduce_overflow(&mut self) {
+        if self.is_overflow() {
+            self.full_reduce();
+        }
+    }
+
     #[inline(always)]
     fn full_reduce(&mut self) {
         let mut low = PRIME_DIFF;
@@ -173,9 +180,7 @@ impl U3072 {
     }
 
     fn div(&mut self, other: &Self) {
-        if self.is_overflow() {
-            self.full_reduce();
-        }
+        self.reduce_overflow();
         // Finalizing an already normalized or add-only multiset divides by one.
         if *other == Self::one() {
             return;
@@ -189,9 +194,7 @@ impl U3072 {
             other.inverse()
         };
         self.mul(&inv);
-        if self.is_overflow() {
-            self.full_reduce();
-        }
+        self.reduce_overflow();
     }
 }
 

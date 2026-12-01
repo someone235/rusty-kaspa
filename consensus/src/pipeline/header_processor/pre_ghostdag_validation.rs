@@ -1,7 +1,7 @@
 use super::*;
 use crate::errors::{BlockProcessResult, RuleError};
-use crate::model::services::reachability::ReachabilityService;
 use crate::model::stores::statuses::StatusesStoreReader;
+use crate::processes::reachability::inquirer;
 use kaspa_consensus_core::blockhash::BlockHashExtensions;
 use kaspa_consensus_core::blockstatus::BlockStatus::StatusInvalid;
 use kaspa_consensus_core::header::Header;
@@ -15,12 +15,6 @@ impl HeaderProcessor {
         self.check_block_timestamp_in_isolation(header)?;
         self.check_parents_limit(header)?;
         Self::check_parents_not_origin(header)
-    }
-
-    pub(super) fn validate_parent_relations(&self, header: &Header) -> BlockProcessResult<()> {
-        self.check_parents_exist(header)?;
-        self.check_parents_incest(header)?;
-        Ok(())
     }
 
     fn check_header_version(&self, header: &Header) -> BlockProcessResult<()> {
@@ -61,7 +55,7 @@ impl HeaderProcessor {
         Ok(())
     }
 
-    fn check_parents_exist(&self, header: &Header) -> BlockProcessResult<()> {
+    pub(super) fn check_parents_exist(&self, header: &Header) -> BlockProcessResult<()> {
         let mut missing_parents = Vec::new();
         for parent in header.direct_parents() {
             match self.statuses_store.read().get(*parent).optional().unwrap() {
@@ -78,20 +72,15 @@ impl HeaderProcessor {
         Ok(())
     }
 
-    fn check_parents_incest(&self, header: &Header) -> BlockProcessResult<()> {
-        let parents = header.direct_parents();
-        for parent_a in parents.iter() {
-            for parent_b in parents.iter() {
-                if parent_a == parent_b {
-                    continue;
-                }
-
-                if self.reachability_service.is_dag_ancestor_of(*parent_a, *parent_b) {
-                    return Err(RuleError::InvalidParentsRelation(*parent_a, *parent_b));
-                }
-            }
+    pub(super) fn check_parents_incest(&self, header: &Header) -> BlockProcessResult<()> {
+        if header.direct_parents().len() < 2 {
+            return Ok(());
         }
-
+        if let Some((ancestor, descendant)) =
+            inquirer::find_ancestor_pair(&*self.reachability_store.read(), header.direct_parents()).unwrap()
+        {
+            return Err(RuleError::InvalidParentsRelation(ancestor, descendant));
+        }
         Ok(())
     }
 

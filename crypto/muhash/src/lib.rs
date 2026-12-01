@@ -105,6 +105,41 @@ impl MuHash {
         self.denominator = U3072::one();
     }
 
+    /// Normalize independent multisets with one field inversion using Montgomery's trick.
+    pub fn batch_normalize(hashes: &mut [&mut Self]) {
+        let mut product = U3072::one();
+        let mut prefixes = alloc::vec::Vec::with_capacity(hashes.len());
+        for (index, hash) in hashes.iter_mut().enumerate() {
+            hash.numerator.reduce_overflow();
+            hash.denominator.reduce_overflow();
+            if hash.denominator == U3072::one() {
+                continue;
+            }
+            if hash.denominator == U3072::zero() {
+                // MuHash defines division by zero as zero. Exclude it from the batch product.
+                hash.numerator = U3072::zero();
+                hash.denominator = U3072::one();
+                continue;
+            }
+            prefixes.push((index, product));
+            product *= hash.denominator;
+        }
+        if prefixes.is_empty() {
+            return;
+        }
+
+        let mut inverse = U3072::one();
+        inverse /= product;
+        for (index, mut prefix) in prefixes.into_iter().rev() {
+            let hash = &mut hashes[index];
+            // inverse = 1 / (prefix * denominator). Peel off this denominator.
+            prefix *= inverse;
+            inverse *= hash.denominator;
+            hash.numerator *= prefix;
+            hash.denominator = U3072::one();
+        }
+    }
+
     #[inline]
     pub fn serialize(&mut self) -> [u8; SERIALIZED_MUHASH_SIZE] {
         self.normalize();
@@ -252,6 +287,42 @@ mod tests {
         let mut out = [0u8; 32];
         out[0] = b;
         out
+    }
+
+    #[test]
+    fn batch_normalization_matches_individual_normalization() {
+        let mut rng = ChaCha8Rng::seed_from_u64(17);
+        let mut hashes = Vec::new();
+        for _ in 0..32 {
+            let mut hash = MuHash::new();
+            hash.add_element(&rng.r#gen::<[u8; 32]>());
+            hash.remove_element(&rng.r#gen::<[u8; 32]>());
+            hashes.push(hash);
+        }
+        // Cover both representations of zero, the first noncanonical one and the largest raw element.
+        let mut prime_bytes = [0xff; crate::ELEMENT_BYTE_SIZE];
+        prime_bytes[..8].copy_from_slice(&0u64.wrapping_sub(crate::u3072::PRIME_DIFF).to_le_bytes());
+        let prime = U3072::from_le_bytes(prime_bytes);
+        prime_bytes[0] += 1;
+        let prime_plus_one = U3072::from_le_bytes(prime_bytes);
+        let max = U3072::from_le_bytes([0xff; crate::ELEMENT_BYTE_SIZE]);
+        let values = [U3072::zero(), U3072::one(), prime, prime_plus_one, max];
+        for numerator in values {
+            for denominator in values {
+                hashes.push(MuHash { numerator, denominator });
+            }
+        }
+
+        let mut expected = hashes.clone();
+        for hash in expected.iter_mut() {
+            hash.normalize();
+        }
+        MuHash::batch_normalize(&mut []);
+        MuHash::batch_normalize(&mut hashes.iter_mut().collect::<Vec<_>>());
+        for (actual, expected) in hashes.iter().zip(expected) {
+            assert_eq!(actual.numerator, expected.numerator);
+            assert_eq!(actual.denominator, expected.denominator);
+        }
     }
 
     #[test]

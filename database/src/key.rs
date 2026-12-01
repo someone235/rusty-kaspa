@@ -4,7 +4,7 @@ use std::fmt::{Debug, Display};
 
 #[derive(Clone)]
 pub struct DbKey {
-    path: SmallVec<[u8; 36]>, // Optimized for the common case of { prefix byte || HASH (32 bytes) }
+    path: SmallVec<[u8; 68]>, // Store prefix plus up to two block hashes without a heap allocation.
     prefix_len: usize,
 }
 
@@ -30,6 +30,14 @@ impl DbKey {
         db_key.add_bucket(bucket);
         db_key.add_key(key);
         db_key
+    }
+
+    pub(crate) fn serialized_set_key(prefix: &[u8], bucket: impl AsRef<[u8]>, entry: &impl serde::Serialize) -> bincode::Result<Self> {
+        let mut key = Self::prefix_only(prefix);
+        key.add_bucket(&bucket);
+        bincode::serialize_into(&mut key.path, entry)?;
+        key.prefix_len = key.path.len();
+        Ok(key)
     }
 
     /// Convenience constructor: `[prefix || key || suffix]`. The suffix bytes
@@ -150,6 +158,21 @@ mod tests {
     use super::*;
     use DatabaseStorePrefixes::*;
     use kaspa_hashes::{HASH_SIZE, Hash};
+
+    #[test]
+    fn set_keys_match_existing_bincode_layout() {
+        fn check<T: serde::Serialize>(entry: &T) {
+            let prefix = [ReachabilityTreeChildren.into(), 0];
+            let bucket = Hash::from_u64_word(17);
+            let previous = DbKey::new_with_bucket(&prefix, bucket, bincode::serialize(entry).unwrap());
+            let current = DbKey::serialized_set_key(&prefix, bucket, entry).unwrap();
+            assert_eq!(current.as_ref(), previous.as_ref());
+            assert_eq!(current.prefix_len(), previous.prefix_len());
+        }
+        check(&Hash::from_u64_word(21));
+        check(&Vec::<u8>::new());
+        check(&vec![9u8; 128]);
+    }
 
     #[test]
     fn test_key_display() {

@@ -44,6 +44,23 @@ impl Matrix {
     }
 
     pub fn compute_rank(&self) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: feature detection above guarantees AVX2 is available on this CPU.
+            return unsafe { self.compute_rank_avx2() };
+        }
+        self.compute_rank_inner()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn compute_rank_avx2(&self) -> usize {
+        self.compute_rank_inner()
+    }
+
+    // Inlining lets LLVM vectorize the same row operations for each available target.
+    #[inline(always)]
+    fn compute_rank_inner(&self) -> usize {
         const EPS: f64 = 1e-9;
         let mut mat_float = self.convert_to_float();
         let mut remaining = &mut mat_float[..];

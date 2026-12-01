@@ -1,3 +1,4 @@
+use crate::model::services::reachability::ReachabilityService;
 use crate::{
     consensus::{
         services::{
@@ -30,7 +31,7 @@ use crate::{
 use crossbeam_channel::{Receiver, Sender};
 use itertools::Itertools;
 use kaspa_consensus_core::{
-    BlockHashSet, BlockLevel,
+    BlockHashMap, BlockHashSet, BlockLevel,
     blockhash::{BlockHashes, ORIGIN},
     blockstatus::BlockStatus::{self, StatusHeaderOnly, StatusInvalid},
     config::genesis::GenesisBlock,
@@ -48,6 +49,7 @@ use std::sync::{Arc, atomic::Ordering};
 use super::super::{MAX_INLINE_BLOCKS, ProcessingCounters};
 use super::HeaderPow;
 
+#[derive(Clone)]
 pub struct HeaderProcessingContext {
     pub hash: Hash,
     pub header: Arc<Header>,
@@ -91,6 +93,27 @@ impl HeaderProcessingContext {
     /// NOTE: expected to be called only after GHOSTDAG computation was pushed into the context
     pub fn ghostdag_data(&self) -> &Arc<GhostdagData> {
         self.ghostdag_data.as_ref().unwrap()
+    }
+}
+
+/// A batch holds at most 128 topologically ordered headers. The transitive past of each new
+/// block, restricted to blocks newly inserted in this batch, fits in one word. All other
+/// known parents predate the batch and therefore cannot contain any of its new blocks in their past.
+#[derive(Default)]
+struct HeaderBatchContext {
+    sibling: Option<HeaderProcessingContext>,
+    ancestry: BlockHashMap<(u128, u128)>,
+}
+
+impl HeaderBatchContext {
+    fn insert(&mut self, hash: Hash, parents: &[Hash]) {
+        let bit = 1u128 << self.ancestry.len();
+        let past = parents.iter().filter_map(|p| self.ancestry.get(p)).fold(bit, |bits, &(_, past)| bits | past);
+        self.ancestry.insert(hash, (bit, past));
+    }
+
+    fn is_ancestor(&self, ancestor: Hash, descendant: Hash) -> Option<bool> {
+        Some(self.ancestry.get(&ancestor)?.0 & self.ancestry.get(&descendant)?.1 != 0)
     }
 }
 
@@ -201,26 +224,26 @@ impl HeaderProcessor {
     }
 
     pub fn worker(self: &Arc<HeaderProcessor>) {
-        while let Ok(msg) = self.receiver.recv() {
-            match msg {
-                BlockProcessingMessage::Exit => {
-                    break;
-                }
-                BlockProcessingMessage::Process(task, block_result_transmitter, virtual_state_result_transmitter) => {
-                    let header = (task.is_ordinary() && task.block().is_header_only()).then(|| task.block().header.clone());
-                    if let Some(task_id) =
-                        self.task_manager.register(task, block_result_transmitter, virtual_state_result_transmitter, header.is_some())
-                    {
-                        let processor = self.clone();
-                        self.thread_pool.spawn(move || {
-                            // PoW depends only on the header. Prepare it concurrently for a stream
-                            // of headers whose contextual validation must wait for their parents.
-                            let pow = header.and_then(|header| processor.prepare_header_pow(&header));
-                            processor.queue_block(task_id, pow);
-                        });
+        'receive: while let Ok(msg) = self.receiver.recv() {
+            if matches!(&msg, BlockProcessingMessage::Process(t, ..) if t.is_ordinary() && t.block().is_header_only())
+                && self.receiver.len() >= 16
+            {
+                let batch: Vec<_> = std::iter::once(msg).chain(self.receiver.try_iter().take(127)).collect();
+                // The usual IBD stream arrives in topological order. Keep its context and commit
+                // work on one thread while the pool prepares independent PoW checks.
+                if Self::is_ordered_header_batch(&batch) {
+                    self.task_manager.wait_for_idle();
+                    self.process_header_batch(batch);
+                } else {
+                    for msg in batch {
+                        let BlockProcessingMessage::Process(task, block_result, virtual_result) = msg else { break 'receive };
+                        self.queue_message(task, block_result, virtual_result);
                     }
                 }
-            };
+            } else {
+                let BlockProcessingMessage::Process(task, block_result, virtual_result) = msg else { break };
+                self.queue_message(task, block_result, virtual_result);
+            }
         }
 
         // Wait until all workers are idle before exiting
@@ -228,6 +251,98 @@ impl HeaderProcessor {
 
         // Pass the exit signal on to the following processor
         self.body_sender.send(BlockProcessingMessage::Exit).unwrap();
+    }
+
+    fn is_ordered_header_batch(batch: &[BlockProcessingMessage]) -> bool {
+        let mut later = BlockHashSet::default();
+        batch.iter().rev().all(|msg| {
+            let BlockProcessingMessage::Process(task, ..) = msg else { return false };
+            let block = task.block();
+            task.is_ordinary()
+                && block.is_header_only()
+                && block.header.direct_parents().iter().all(|p| !later.contains(p))
+                && later.insert(block.hash())
+        })
+    }
+
+    fn process_header_batch(self: &Arc<Self>, batch: Vec<BlockProcessingMessage>) {
+        let groups = batch.into_iter().chunks(4);
+        let mut prepared = Vec::new();
+        for group in &groups {
+            let messages: Vec<_> = group.collect();
+            let (sender, receiver) = crossbeam_channel::bounded(1);
+            let processor = self.clone();
+            self.thread_pool.spawn_fifo(move || {
+                let group: Vec<_> = messages
+                    .into_iter()
+                    .map(|msg| {
+                        let BlockProcessingMessage::Process(task, block_result, virtual_result) = msg else { unreachable!() };
+                        let pow = processor.prepare_header_pow(&task.block().header);
+                        if pow.as_ref().is_some_and(|pow| pow.meets_target || processor.skip_proof_of_work) {
+                            processor.reachability_store.read().prefetch_empty_sets(task.block().hash());
+                        }
+                        (task, block_result, virtual_result, pow)
+                    })
+                    .collect();
+                let _ = sender.send(group);
+            });
+            prepared.push(receiver);
+        }
+
+        let mut prune_guard = None;
+        let mut batch_context = HeaderBatchContext::default();
+        for group in prepared {
+            let messages = match group.try_recv() {
+                Ok(messages) => messages,
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    // A queued pool task may itself be waiting for a pruning writer. Release
+                    // the read lock before waiting for PoW, and discard state tied to that lock.
+                    drop(prune_guard.take());
+                    batch_context = HeaderBatchContext::default();
+                    group.recv().unwrap()
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => panic!("header preparation worker exited"),
+            };
+            prune_guard.get_or_insert_with(|| self.pruning_lock.blocking_read());
+            for (task, block_result, virtual_result, pow) in messages {
+                let res = self.process_locked_header(&task, pow, Some(&mut batch_context));
+                let _ = block_result.send(res.clone());
+                let _ = virtual_result.send(res);
+            }
+        }
+    }
+
+    fn queue_message(
+        self: &Arc<Self>,
+        task: BlockTask,
+        block_result_transmitter: super::super::deps_manager::BlockResultSender,
+        virtual_state_result_transmitter: super::super::deps_manager::BlockResultSender,
+    ) {
+        // During headers-first sync the body stream often arrives after the entire header
+        // queue drained. Forward these bodies in receiver order, so the body task manager
+        // registers every pending parent before its children.
+        if !task.block().is_header_only() && self.task_manager.is_idle() {
+            let _prune_guard = self.pruning_lock.blocking_read();
+            if self.statuses_store.read().cached_status(task.block().hash()) == Some(StatusHeaderOnly) {
+                self.body_sender
+                    .send(BlockProcessingMessage::Process(task, block_result_transmitter, virtual_state_result_transmitter))
+                    .unwrap();
+                return;
+            }
+        }
+
+        let header = (task.is_ordinary() && task.block().is_header_only()).then(|| task.block().header.clone());
+        if let Some(task_id) =
+            self.task_manager.register(task, block_result_transmitter, virtual_state_result_transmitter, header.is_some())
+        {
+            let processor = self.clone();
+            self.thread_pool.spawn(move || {
+                // PoW depends only on the header. Prepare it concurrently for a stream
+                // of headers whose contextual validation must wait for their parents.
+                let pow = header.and_then(|header| processor.prepare_header_pow(&header));
+                processor.queue_block(task_id, pow);
+            });
+        }
     }
 
     fn prepare_header_pow(&self, header: &Header) -> Option<HeaderPow> {
@@ -275,6 +390,15 @@ impl HeaderProcessor {
 
     fn process_header(&self, task: &BlockTask, pow: Option<HeaderPow>) -> BlockProcessResult<BlockStatus> {
         let _prune_guard = self.pruning_lock.blocking_read();
+        self.process_locked_header(task, pow, None)
+    }
+
+    fn process_locked_header(
+        &self,
+        task: &BlockTask,
+        pow: Option<HeaderPow>,
+        mut batch: Option<&mut HeaderBatchContext>,
+    ) -> BlockProcessResult<BlockStatus> {
         let header = &task.block().header;
         let status_option = self.statuses_store.read().get(header.hash).optional().unwrap();
 
@@ -293,7 +417,34 @@ impl HeaderProcessor {
         // Validate the header depending on task type
         match task {
             BlockTask::Ordinary { .. } => {
-                let ctx = self.validate_header(header, block_level)?;
+                let reused = batch.as_deref().and_then(|b| b.sibling.as_ref()).filter(|ctx| {
+                    let previous = &ctx.header;
+                    previous.parents_by_level == header.parents_by_level
+                        && previous.blue_score == header.blue_score
+                        && previous.blue_work == header.blue_work
+                        && previous.daa_score == header.daa_score
+                        && previous.bits == header.bits
+                        && previous.timestamp <= header.timestamp
+                        && ctx.pruning_point == self.pruning_point_store.read().pruning_point().unwrap()
+                        && !self.ghostdag_store.has(header.hash).unwrap()
+                });
+                let ctx = if let Some(ctx) = reused {
+                    // Every contextual field is derived from these same parents. A later
+                    // timestamp passes the same lower bound. Recheck status since a concurrent
+                    // body validation can invalidate a parent.
+                    self.check_parents_exist(header)?;
+                    self.counters.mergeset_counts.fetch_add(ctx.ghostdag_data().mergeset_size() as u64, Ordering::Relaxed);
+                    HeaderProcessingContext { hash: header.hash, header: header.clone(), block_level, ..ctx.clone() }
+                } else {
+                    let ctx = self.validate_header(header, block_level, batch.as_deref())?;
+                    if let Some(batch) = batch.as_mut() {
+                        batch.sibling = Some(ctx.clone());
+                    }
+                    ctx
+                };
+                if let Some(batch) = batch {
+                    batch.insert(ctx.hash, &ctx.known_direct_parents);
+                }
                 self.commit_header(ctx, header);
             }
             BlockTask::Trusted { .. } => {
@@ -310,10 +461,28 @@ impl HeaderProcessor {
     }
 
     /// Runs contextual validation after the header passes isolation checks
-    fn validate_header(&self, header: &Arc<Header>, block_level: BlockLevel) -> BlockProcessResult<HeaderProcessingContext> {
-        self.validate_parent_relations(header)?;
+    fn validate_header(
+        &self,
+        header: &Arc<Header>,
+        block_level: BlockLevel,
+        batch: Option<&HeaderBatchContext>,
+    ) -> BlockProcessResult<HeaderProcessingContext> {
+        self.check_parents_exist(header)?;
+        if let Some(batch) = batch
+            && header.direct_parents().iter().all(|p| batch.ancestry.contains_key(p))
+        {
+            for &a in header.direct_parents() {
+                for &b in header.direct_parents() {
+                    if a != b && batch.is_ancestor(a, b) == Some(true) {
+                        return Err(RuleError::InvalidParentsRelation(a, b));
+                    }
+                }
+            }
+        } else {
+            self.check_parents_incest(header)?;
+        }
         let mut ctx = self.build_processing_context(header, block_level);
-        self.ghostdag(&mut ctx);
+        self.ghostdag(&mut ctx, batch);
         self.pre_pow_validation(&mut ctx, header)?;
 
         if let Err(e) = self.post_pow_validation(&mut ctx, header) {
@@ -327,7 +496,7 @@ impl HeaderProcessor {
     // Trusted headers only need GHOSTDAG computation after isolation checks.
     fn validate_trusted_header(&self, header: &Arc<Header>, block_level: BlockLevel) -> BlockProcessResult<HeaderProcessingContext> {
         let mut ctx = self.build_processing_context(header, block_level);
-        self.ghostdag(&mut ctx);
+        self.ghostdag(&mut ctx, None);
         Ok(ctx)
     }
 
@@ -358,13 +527,16 @@ impl HeaderProcessor {
     }
 
     /// Runs the GHOSTDAG algorithm and writes the data into the context (if hasn't run already)
-    fn ghostdag(&self, ctx: &mut HeaderProcessingContext) {
-        let ghostdag_data = self
-            .ghostdag_store
-            .get_data(ctx.hash)
-            .optional()
-            .unwrap()
-            .unwrap_or_else(|| Arc::new(self.ghostdag_manager.ghostdag(&ctx.known_direct_parents)));
+    fn ghostdag(&self, ctx: &mut HeaderProcessingContext, batch: Option<&HeaderBatchContext>) {
+        let ghostdag_data = self.ghostdag_store.get_data(ctx.hash).optional().unwrap().unwrap_or_else(|| {
+            if let Some(batch) = batch {
+                Arc::new(self.ghostdag_manager.ghostdag_with_ancestry(&ctx.known_direct_parents, &|a, b| {
+                    batch.is_ancestor(a, b).unwrap_or_else(|| self.reachability_service.is_dag_ancestor_of(a, b))
+                }))
+            } else {
+                Arc::new(self.ghostdag_manager.ghostdag(&ctx.known_direct_parents))
+            }
+        });
         self.counters.mergeset_counts.fetch_add(ghostdag_data.mergeset_size() as u64, Ordering::Relaxed);
         ctx.ghostdag_data = Some(ghostdag_data);
     }
@@ -511,5 +683,73 @@ impl HeaderProcessor {
         self.db.write(batch).unwrap();
         drop(hst_write);
         drop(relations_write);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HeaderBatchContext;
+    use kaspa_hashes::Hash;
+
+    #[test]
+    fn batch_ancestry_distinguishes_siblings_and_includes_merged_pasts() {
+        let mut batch = HeaderBatchContext::default();
+        let hashes = [1u64, 2, 3, 4, 5].map(Hash::from);
+        let [outside, a, b, c, d] = hashes;
+        batch.insert(a, &[outside]);
+        batch.insert(b, &[outside]);
+        batch.insert(c, &[a]);
+        batch.insert(d, &[b, c]);
+        assert_eq!(batch.is_ancestor(a, b), Some(false));
+        assert_eq!(batch.is_ancestor(b, a), Some(false));
+        assert_eq!(batch.is_ancestor(a, d), Some(true));
+        assert_eq!(batch.is_ancestor(b, d), Some(true));
+        assert_eq!(batch.is_ancestor(c, c), Some(true));
+        assert_eq!(batch.is_ancestor(outside, d), None);
+        assert_eq!(batch.is_ancestor(d, outside), None);
+    }
+
+    #[tokio::test]
+    async fn batched_siblings_validate_each_header_and_skip_failed_ancestors() {
+        use crate::{config::ConfigBuilder, consensus::test_consensus::TestConsensus, errors::RuleError, params::SIMNET_PARAMS};
+        use kaspa_consensus_core::{api::ConsensusApi, block::Block, blockstatus::BlockStatus::StatusHeaderOnly};
+
+        let config = ConfigBuilder::new(SIMNET_PARAMS).edit_consensus_params(|p| p.skip_proof_of_work = false).build();
+        let consensus = TestConsensus::new(&config);
+        let sibling = consensus.build_header_with_parents(1.into(), vec![config.genesis.hash]);
+        let mut results = Vec::new();
+        // Queue the whole batch before starting the workers so it takes the ordered header path.
+        for id in 1..=24u64 {
+            let mut header = sibling.clone();
+            header.hash = id.into();
+            match id {
+                2 => header.blue_score += 1,
+                3 => header.timestamp -= 1, // equal to the parent median
+                5 => header.daa_score += 1,
+                6 => header.bits -= 1,
+                7 => header.parents_by_level.set_direct_parents(vec![2.into()]),
+                _ => {}
+            }
+            let pow = kaspa_pow::State::new(&header);
+            header.nonce = (0..).find(|&n| pow.check_pow(n).0 == (id != 4)).unwrap();
+            let result = consensus.validate_and_insert_block(Block::from_header(header));
+            results.push((id, result));
+        }
+        let handles = consensus.init();
+        for (id, futures) in results {
+            for result in [futures.block_task.await, futures.virtual_state_task.await] {
+                let expected = match id {
+                    2 => matches!(result, Err(RuleError::UnexpectedHeaderBlueScore(..))),
+                    3 => matches!(result, Err(RuleError::TimeTooOld(..))),
+                    4 => matches!(result, Err(RuleError::InvalidPoW)),
+                    5 => matches!(result, Err(RuleError::UnexpectedHeaderDaaScore(..))),
+                    6 => matches!(result, Err(RuleError::UnexpectedDifficulty(..))),
+                    7 => matches!(result, Err(RuleError::InvalidParent(_))),
+                    _ => matches!(result, Ok(StatusHeaderOnly)),
+                };
+                assert!(expected, "header {id} produced {result:?}");
+            }
+        }
+        consensus.shutdown(handles);
     }
 }

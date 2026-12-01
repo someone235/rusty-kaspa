@@ -86,7 +86,22 @@ impl<T: HeaderStoreReader, U: ReachabilityStoreReader, V: RelationsStoreReader> 
         let mut origin_children_headers = None;
         let mut parents = CompressedParents::default();
 
+        let max_parent_level = direct_parent_headers.iter().map(|h| h.block_level).max().unwrap();
         for block_level in 0..=self.max_block_level {
+            // Once all the direct parents are below this level, they frequently have the same
+            // ancestors. In the common singleton case the antichain and its ordering are known.
+            if block_level > max_parent_level {
+                let first = self.parents_at_level(&direct_parent_headers[0].header, block_level);
+                if first.len() <= 1
+                    && direct_parent_headers[1..].iter().all(|h| self.parents_at_level(&h.header, block_level) == first)
+                {
+                    if first == std::slice::from_ref(&self.genesis_hash) {
+                        break;
+                    }
+                    parents.push_from_slice(first);
+                    continue;
+                }
+            }
             // Direct parents are guaranteed to be in one another's anticones so add them all to
             // all the block levels they occupy.
             // IndexMap is important here to preserve the original order of direct parents (level 0).

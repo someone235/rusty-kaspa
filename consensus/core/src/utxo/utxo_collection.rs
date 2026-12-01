@@ -91,25 +91,15 @@ impl UtxoCollectionExtensions for UtxoCollection {
 // Functions for UTXO diff algebra with daa score dimension considerations
 //
 
-/// Calculates the intersection and subtraction between two utxo collections.
-/// The function returns with the following outcome:
-///
-/// `result    = result ∪ (this ∩ other)`
-///
-/// `remainder = remainder ∪ (this ∖ other)`
-///
-/// where the set operators demand equality also on the DAA score dimension
-pub(super) fn intersection_with_remainder_having_daa_score_in_place(
-    this: &UtxoCollection,
-    other: &UtxoCollection,
-    result: &mut UtxoCollection,
-    remainder: &mut UtxoCollection,
-) {
-    for (outpoint, entry) in this.iter() {
-        if other.contains_with_daa_score(outpoint, entry.block_daa_score) {
-            result.insert(*outpoint, entry.clone());
+/// Cancel changes against the inverse set at the same DAA score. Keep all other changes.
+pub(super) fn cancel_or_insert(changes: &UtxoCollection, inverse: &mut UtxoCollection, applied: &mut UtxoCollection) {
+    for (outpoint, entry) in changes {
+        if let hashbrown::hash_map::Entry::Occupied(existing) = inverse.entry(*outpoint)
+            && existing.get().block_daa_score == entry.block_daa_score
+        {
+            existing.remove();
         } else {
-            remainder.insert(*outpoint, entry.clone());
+            applied.insert(*outpoint, entry.clone());
         }
     }
 }

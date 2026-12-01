@@ -12,6 +12,15 @@ pub fn unordered_mergeset_without_selected_parent<S: RelationsStoreReader + ?Siz
     selected_parent: Hash,
     parents: &[Hash],
 ) -> BlockHashSet {
+    unordered_mergeset_with_ancestry(relations, selected_parent, parents, &|a, b| reachability.is_dag_ancestor_of(a, b))
+}
+
+pub(super) fn unordered_mergeset_with_ancestry(
+    relations: &(impl RelationsStoreReader + ?Sized),
+    selected_parent: Hash,
+    parents: &[Hash],
+    ancestor: &impl Fn(Hash, Hash) -> bool,
+) -> BlockHashSet {
     let mut queue: VecDeque<_> = parents.iter().copied().filter(|p| p != &selected_parent).collect();
     let mut mergeset: BlockHashSet = queue.iter().copied().collect();
     let mut past = BlockHashSet::new();
@@ -26,7 +35,7 @@ pub fn unordered_mergeset_without_selected_parent<S: RelationsStoreReader + ?Siz
                 continue;
             }
 
-            if reachability.is_dag_ancestor_of(*parent, selected_parent) {
+            if ancestor(*parent, selected_parent) {
                 past.insert(*parent);
                 continue;
             }

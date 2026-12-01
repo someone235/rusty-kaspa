@@ -131,8 +131,7 @@ where
     }
 
     fn get_db_key(&self, key: &TKey, data: &TData) -> Result<DbKey, StoreError> {
-        let bin_data = bincode::serialize(&data)?;
-        Ok(DbKey::new_with_bucket(&self.prefix, key, bin_data))
+        Ok(DbKey::serialized_set_key(&self.prefix, key, data)?)
     }
 
     pub fn delete_bucket(&self, mut writer: impl DbWriter, key: TKey) -> Result<(), StoreError> {

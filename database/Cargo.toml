@@ -24,7 +24,7 @@ parking_lot.workspace = true
 rand.workspace = true
 rocksdb.workspace = true
 serde.workspace = true
-smallvec.workspace = true
+smallvec = { workspace = true, features = ["write"] }
 tempfile.workspace = true
 thiserror.workspace = true
 

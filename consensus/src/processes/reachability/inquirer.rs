@@ -173,15 +173,59 @@ pub fn is_chain_ancestor_of(store: &(impl ReachabilityStoreReader + ?Sized), thi
 /// The complexity of this method is `O(log(|future_covering_set(this)|))`
 pub fn is_dag_ancestor_of(store: &(impl ReachabilityStoreReader + ?Sized), this: Hash, queried: Hash) -> Result<bool> {
     // First, check if `this` is a chain ancestor of queried
-    if is_chain_ancestor_of(store, this, queried)? {
+    let ancestor_interval = store.get_interval(this)?;
+    let descendant_interval = store.get_interval(queried)?;
+    if ancestor_interval.contains(descendant_interval) {
         return Ok(true);
     }
     // Otherwise, use previously registered future blocks to complete the
     // DAG reachability test
-    match binary_search_descendant(store, store.get_future_covering_set(this)?.as_slice(), queried)? {
+    match binary_search_descendant_interval(store, store.get_future_covering_set(this)?.as_slice(), descendant_interval)? {
         SearchOutput::Found(_, _) => Ok(true),
         SearchOutput::NotFound(_) => Ok(false),
     }
+}
+
+/// Find a pair that violates the antichain requirement for a block's direct parents.
+pub fn find_ancestor_pair(store: &(impl ReachabilityStoreReader + ?Sized), parents: &[Hash]) -> Result<Option<(Hash, Hash)>> {
+    if parents.windows(2).all(|pair| pair[0] == pair[1]) {
+        return Ok(None);
+    }
+    // Read each interval on its first comparison. An earlier invalid pair must still be
+    // reported before attempting to access any later parents that may have been pruned.
+    let mut intervals: smallvec::SmallVec<[Option<Interval>; 8]> = smallvec::smallvec![None; parents.len()];
+    let mut interval_at = |index: usize| -> Result<Interval> {
+        if let Some(interval) = intervals[index] {
+            return Ok(interval);
+        }
+        let interval = store.get_interval(parents[index])?;
+        intervals[index] = Some(interval);
+        Ok(interval)
+    };
+    for (i, &ancestor) in parents.iter().enumerate() {
+        let ancestor_interval = interval_at(i)?;
+        let mut covering_set = None;
+        for (j, &other) in parents.iter().enumerate() {
+            if ancestor == other {
+                continue;
+            }
+            let other_interval = interval_at(j)?;
+            if ancestor_interval.contains(other_interval) {
+                return Ok(Some((ancestor, other)));
+            }
+            if other_interval.contains(ancestor_interval) {
+                continue;
+            }
+            if covering_set.is_none() {
+                covering_set = Some(store.get_future_covering_set(ancestor)?);
+            }
+            let set = covering_set.as_ref().unwrap();
+            if matches!(binary_search_descendant_interval(store, set, other_interval)?, SearchOutput::Found(_, _)) {
+                return Ok(Some((ancestor, other)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Finds the tree child of `ancestor` which is also a chain ancestor of `descendant`.
@@ -223,13 +267,20 @@ fn binary_search_descendant(
     ordered_hashes: &[Hash],
     descendant: Hash,
 ) -> Result<SearchOutput> {
+    binary_search_descendant_interval(store, ordered_hashes, store.get_interval(descendant)?)
+}
+
+fn binary_search_descendant_interval(
+    store: &(impl ReachabilityStoreReader + ?Sized),
+    ordered_hashes: &[Hash],
+    descendant_interval: Interval,
+) -> Result<SearchOutput> {
     if cfg!(debug_assertions) {
         // This is a linearly expensive assertion, keep it debug only
         assert_hashes_ordered(store, ordered_hashes);
     }
 
     // `Interval::end` represents the unique number allocated to this block.
-    let descendant_interval = store.get_interval(descendant)?;
     let point = descendant_interval.end;
 
     // The reachability tree often has a single child along the selected chain.
@@ -373,11 +424,15 @@ mod tests {
         // Assert expected futures
         for (x, y) in test.expected_past_relations.iter().copied() {
             assert!(reachability.in_past_of(x, y));
+            let (x, y) = (Hash::from(x), Hash::from(y));
+            assert_eq!(find_ancestor_pair(reachability, &[y, y, x]).unwrap(), Some((x, y)));
+            assert_eq!(find_ancestor_pair(reachability, &[x, y, u64::MAX.into()]).unwrap(), Some((x, y)));
         }
 
         // Assert expected anticones
         for (x, y) in test.expected_anticone_relations.iter().copied() {
             assert!(reachability.are_anticone(x, y));
+            assert_eq!(find_ancestor_pair(reachability, &[x.into(), y.into(), x.into()]).unwrap(), None);
         }
 
         let mut hashes_ref = subtree(reachability, ORIGIN);

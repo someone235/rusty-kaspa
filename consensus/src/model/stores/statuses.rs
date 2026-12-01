@@ -35,6 +35,10 @@ impl DbStatusesStore {
         Self { db: Arc::clone(&db), access: CachedDbAccess::new(db, cache_policy, DatabaseStorePrefixes::Statuses.into()) }
     }
 
+    pub fn cached_status(&self, hash: Hash) -> Option<BlockStatus> {
+        self.access.read_from_cache(hash)
+    }
+
     pub fn clone_with_new_cache(&self, cache_policy: CachePolicy) -> Self {
         Self::new(Arc::clone(&self.db), cache_policy)
     }

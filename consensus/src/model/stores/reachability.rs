@@ -81,11 +81,11 @@ pub trait ReachabilityStore: ReachabilityStoreReader {
 #[derive(Clone)]
 struct DbReachabilitySet {
     access: DbSetAccess<Hash, Hash>,
-    cache: Cache<Hash, BlockHashes>,
+    cache: Cache<Hash, BlockHashes, BlockHasher>,
 }
 
 impl DbReachabilitySet {
-    fn new(set_access: DbSetAccess<Hash, Hash>, set_cache: Cache<Hash, BlockHashes>) -> Self {
+    fn new(set_access: DbSetAccess<Hash, Hash>, set_cache: Cache<Hash, BlockHashes, BlockHasher>) -> Self {
         Self { access: set_access, cache: set_cache }
     }
 
@@ -144,6 +144,12 @@ impl DbReachabilitySet {
     fn delete(&mut self, writer: impl DbWriter, hash: Hash) -> Result<(), StoreError> {
         self.cache.remove(&hash);
         self.access.delete_bucket(writer, hash)
+    }
+
+    fn cache_if_empty(&self, hash: Hash) {
+        if !self.cache.contains_key(&hash) && self.access.bucket_iterator(hash).next().is_none() {
+            self.cache.insert(hash, BlockHashes::default());
+        }
     }
 
     fn read<K, F>(&self, hash: Hash, f: F) -> Result<BlockHashes, StoreError>
@@ -215,6 +221,13 @@ impl DbReachabilityStore {
             reindex_root: CachedDbItem::new(db, reindex_root_prefix),
             prefix_tail,
         }
+    }
+
+    /// Preload empty sets before a batch of headers becomes ready. A real prefix read keeps
+    /// old or previously populated buckets authoritative, including after database reopen.
+    pub(crate) fn prefetch_empty_sets(&self, hash: Hash) {
+        self.children_access.cache_if_empty(hash);
+        self.fcs_access.cache_if_empty(hash);
     }
 
     pub fn clone_with_new_cache(&self, cache_policy: CachePolicy, sets_cache_policy: CachePolicy) -> Self {

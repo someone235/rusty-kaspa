@@ -84,32 +84,92 @@ macro_rules! sha256_hasher {
     )*};
 }
 
+/// Shared by instances of a macro-generated domain-separated hasher.
+#[doc(hidden)]
+pub struct Blake2bPrefixCache {
+    domain: &'static [u8],
+    #[cfg(feature = "std")]
+    prefixes: std::sync::LazyLock<alloc::boxed::Box<[std::sync::OnceLock<blake2b_simd::State>]>>,
+    #[cfg(feature = "std")]
+    empty_digest: std::sync::OnceLock<crate::Hash>,
+}
+
+impl Blake2bPrefixCache {
+    pub const fn new(domain: &'static [u8]) -> Self {
+        Self {
+            domain,
+            #[cfg(feature = "std")]
+            prefixes: std::sync::LazyLock::new(|| (0..256).map(|_| std::sync::OnceLock::new()).collect()),
+            #[cfg(feature = "std")]
+            empty_digest: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn initial_state(&self) -> blake2b_simd::State {
+        blake2b_simd::Params::new().hash_length(32).key(self.domain).to_state()
+    }
+
+    #[inline]
+    pub fn update(&self, state: &mut Option<blake2b_simd::State>, bytes: &[u8]) {
+        if let Some(state) = state {
+            state.update(bytes);
+        } else if let Some((&first, rest)) = bytes.split_first() {
+            // The first message byte makes BLAKE2 compress the padded domain key as a
+            // non-final block. Reusing the resulting state saves one compression per message.
+            let start = || {
+                let mut state = self.initial_state();
+                state.update(&[first]);
+                state
+            };
+            #[cfg(feature = "std")]
+            let mut initial = self.prefixes[first as usize].get_or_init(start).clone();
+            #[cfg(not(feature = "std"))]
+            let mut initial = start();
+            initial.update(rest);
+            *state = Some(initial);
+        }
+    }
+
+    #[inline]
+    pub fn finalize(&self, state: Option<blake2b_simd::State>) -> crate::Hash {
+        let digest = |state: blake2b_simd::State| crate::Hash::from_bytes(state.finalize().as_bytes().try_into().unwrap());
+        if let Some(state) = state {
+            return digest(state);
+        }
+        // For an empty message the domain block is the final block.
+        let empty = || digest(self.initial_state());
+        #[cfg(feature = "std")]
+        return *self.empty_digest.get_or_init(empty);
+        #[cfg(not(feature = "std"))]
+        empty()
+    }
+}
+
 #[macro_export]
 macro_rules! blake2b_hasher {
     ($(struct $name:ident => $domain_sep:literal),+ $(,)? ) => {$(
         #[derive(Clone)]
-        pub struct $name($crate::blake2b_simd::State);
+        pub struct $name(Option<$crate::blake2b_simd::State>);
 
         impl $name {
             #[inline(always)]
             pub fn new() -> Self {
-                Self(
-                    $crate::blake2b_simd::Params::new()
-                        .hash_length(32)
-                        .key($domain_sep)
-                        .to_state(),
-                )
+                Self(None)
+            }
+
+            #[inline(always)]
+            fn cache() -> &'static $crate::Blake2bPrefixCache {
+                static CACHE: $crate::Blake2bPrefixCache = $crate::Blake2bPrefixCache::new($domain_sep);
+                &CACHE
             }
 
             pub fn write<A: AsRef<[u8]>>(&mut self, data: A) {
-                self.0.update(data.as_ref());
+                Self::cache().update(&mut self.0, data.as_ref());
             }
 
             #[inline(always)]
             pub fn finalize(self) -> $crate::Hash {
-                let mut out = [0u8; 32];
-                out.copy_from_slice(self.0.finalize().as_bytes());
-                $crate::Hash::from_bytes(out)
+                Self::cache().finalize(self.0)
             }
         }
     $crate::impl_hasher!{ struct $name }
@@ -198,6 +258,27 @@ mod tests {
             println!("data: {data:?}");
             let hash = hasher.update(data).clone().finalize();
             assert_eq!(hash.to_string(), *expected, "Type: {}", std::any::type_name::<H>());
+        }
+    }
+
+    #[test]
+    fn blake2b_matches_keyed_hash_across_block_boundaries() {
+        let mut data = [0; 257];
+        for first in 0u8..=255 {
+            for (i, byte) in data.iter_mut().enumerate() {
+                *byte = first.wrapping_add(i as u8);
+            }
+            for length in [0, 1, 127, 128, 129, 256, 257] {
+                let input = &data[..length];
+                let reference = blake2b_simd::Params::new().hash_length(32).key(b"MuHashElement").hash(input);
+                let mut hasher = MuHashElementHash::new();
+                hasher.write([]);
+                for chunk in input.chunks(17) {
+                    hasher.write(chunk);
+                    hasher.write([]);
+                }
+                assert_eq!(hasher.finalize().as_bytes().as_slice(), reference.as_bytes());
+            }
         }
     }
 

@@ -10,7 +10,6 @@ use kaspa_consensus_core::{
     mass::{ContextualMasses, Mass, NonContextualMasses},
     merkle::calc_hash_merkle_root,
     subnets::SubnetworkId,
-    tx::TransactionOutpoint,
 };
 
 impl BlockBodyProcessor {
@@ -23,9 +22,7 @@ impl BlockBodyProcessor {
         // A validated coinbase has no inputs. These checks only apply if the
         // block also contains non-coinbase transactions.
         if block.transactions.len() > 1 {
-            self.check_duplicate_transactions(block)?;
-            self.check_block_double_spends(block)?;
-            self.check_no_chained_transactions(block)?;
+            Self::check_transaction_dependencies(block)?;
         }
         Ok(mass)
     }
@@ -127,40 +124,28 @@ impl BlockBodyProcessor {
         Ok(Mass::new(NonContextualMasses::new(total_compute_mass, total_transient_mass), ContextualMasses::new(total_storage_mass)))
     }
 
-    fn check_block_double_spends(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
-        let mut existing = HashSet::new();
-        for input in block.transactions.iter().flat_map(|tx| &tx.inputs) {
-            if !existing.insert(input.previous_outpoint) {
-                return Err(RuleError::DoubleSpendInSameBlock(input.previous_outpoint));
-            }
-        }
-        Ok(())
-    }
-
-    fn check_no_chained_transactions(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
-        let mut block_created_outpoints = HashSet::new();
+    fn check_transaction_dependencies(block: &Block) -> BlockProcessResult<()> {
+        let mut output_counts = HashMap::with_capacity(block.transactions.len());
         for tx in block.transactions.iter() {
-            for index in 0..tx.outputs.len() {
-                block_created_outpoints.insert(TransactionOutpoint { transaction_id: tx.id(), index: index as u32 });
-            }
-        }
-
-        for input in block.transactions.iter().flat_map(|tx| &tx.inputs) {
-            if block_created_outpoints.contains(&input.previous_outpoint) {
-                return Err(RuleError::ChainedTransaction(input.previous_outpoint));
-            }
-        }
-        Ok(())
-    }
-
-    fn check_duplicate_transactions(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
-        let mut ids = HashSet::new();
-        for tx in block.transactions.iter() {
-            if !ids.insert(tx.id()) {
+            if output_counts.insert(tx.id(), tx.outputs.len()).is_some() {
                 return Err(RuleError::DuplicateTransactions(tx.id()));
             }
         }
 
+        let mut spent = HashSet::new();
+        let mut first_chained = None;
+        for input in block.transactions.iter().flat_map(|tx| &tx.inputs) {
+            let outpoint = input.previous_outpoint;
+            if !spent.insert(outpoint) {
+                return Err(RuleError::DoubleSpendInSameBlock(outpoint));
+            }
+            if first_chained.is_none() && output_counts.get(&outpoint.transaction_id).is_some_and(|&n| (outpoint.index as usize) < n) {
+                first_chained = Some(outpoint);
+            }
+        }
+        if let Some(outpoint) = first_chained {
+            return Err(RuleError::ChainedTransaction(outpoint));
+        }
         Ok(())
     }
 }
