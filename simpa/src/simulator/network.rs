@@ -31,6 +31,7 @@ pub struct KaspaNetworkSimulator {
     target_blocks: Option<u64>, // Target simulation blocks
     output_dir: Option<String>, // Possible permanent output directory
     seed: Option<u64>,          // Optional deterministic simulation seed
+    fresh_keys: bool,
 }
 
 impl KaspaNetworkSimulator {
@@ -54,7 +55,13 @@ impl KaspaNetworkSimulator {
             target_blocks,
             output_dir,
             seed,
+            fresh_keys: false,
         }
+    }
+
+    pub fn with_fresh_keys(mut self, enabled: bool) -> Self {
+        self.fresh_keys = enabled;
+        self
     }
 
     pub fn init(
@@ -129,7 +136,7 @@ impl KaspaNetworkSimulator {
             let handles = consensus.run_processors();
             let (sk, pk) = secp.generate_keypair(&mut rng);
             let miner_rng = StdRng::seed_from_u64(rng.next_u64());
-            let miner_process = Box::new(Miner::new(
+            let mut miner_process = Miner::new(
                 i,
                 self.bps,
                 1f64 / num_miners as f64,
@@ -144,8 +151,11 @@ impl KaspaNetworkSimulator {
                     long_payload,
                     lane_producer: lane_producer(i),
                 },
-            ));
-            self.simulation.register(i, miner_process);
+            );
+            if self.fresh_keys {
+                miner_process.enable_fresh_keys();
+            }
+            self.simulation.register(i, Box::new(miner_process));
             self.consensuses.push((consensus, handles, lifetime));
         }
         self

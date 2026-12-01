@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Replay one 22,400-block Simpa database on one or two release builds.
+"""Replay one 22,400-block Simpa database on release builds of Simpa.
 
 Example: python3 simpa/ibd-bench.py ./fixture ./simpa-baseline ./simpa-candidate
-Use --generate once to create a fresh, randomized fixture with the first binary.
+Use --generate once to create a randomized fixture with fresh signing keys.
+Every build validates fresh copies of that same fixture for at least 60 timed seconds by default.
+To compare CPU and optional CUDA builds, pass both candidate executables after the baseline.
 """
 
 import argparse
@@ -21,7 +23,7 @@ ARGS = ["--testnet11", "--bps=10", "--delay=0.2", "--miners=1", "--tpb=8",
 TIMER = re.compile(r"Total validation time: ([\d.]+)(ms|s), (header|block) processing rate:")
 
 
-def replay(database, binary):
+def replay(database, binary, devices=None):
     with tempfile.TemporaryDirectory(dir=database.parent) as temp:
         source = Path(temp) / "source"
         shutil.copytree(database, source)
@@ -32,8 +34,12 @@ def replay(database, binary):
     timers = {phase: float(value) / (1000 if unit == "ms" else 1) for value, unit, phase in TIMER.findall(result.stdout)}
     workload = re.search(r"Validating (\d+) blocks with (\d+) transactions overall", result.stdout)
     if (result.returncode or timers.keys() != {"header", "block"} or not workload
-            or int(workload[1]) != BLOCKS or "is disqualified from virtual chain" in result.stdout):
+            or int(workload[1]) != BLOCKS or int(workload[2]) <= BLOCKS or "is disqualified from virtual chain" in result.stdout):
         raise RuntimeError(f"{binary} failed to validate the fixture\n{result.stdout}")
+    if devices is not None:
+        device = re.search(r"Initialized CUDA Schnorr verifier on ([^\r\n]+)", result.stdout)
+        used_device = device and "CUDA Schnorr verifier completed its first batch" in result.stdout
+        devices.add(device[1] if used_device else "CPU")
     return timers["header"], timers["block"], int(workload[2])
 
 
@@ -41,33 +47,47 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("database", type=Path)
     parser.add_argument("baseline", type=Path)
-    parser.add_argument("candidate", type=Path, nargs="?")
+    parser.add_argument("candidate", type=Path, nargs="*")
     parser.add_argument("--generate", action="store_true", help="create the database before replay (destination must be new)")
+    parser.add_argument("--fixture-tool", type=Path, help="fresh-key-capable Simpa for generation and fixture checks (defaults to the last binary)")
     parser.add_argument("--seconds", type=float, default=60, help="minimum timed validation per build (0 for one replay)")
     args = parser.parse_args()
     if not math.isfinite(args.seconds) or args.seconds < 0:
         parser.error("--seconds must be finite and nonnegative")
     database = args.database.resolve()
-    binaries = [args.baseline.resolve()] + ([args.candidate.resolve()] if args.candidate else [])
+    binaries = [path.resolve() for path in [args.baseline, *args.candidate]]
+    fixture_tool = args.fixture_tool.resolve() if args.fixture_tool else binaries[-1]
     if args.generate:
         if database.exists():
             parser.error(f"database path already exists: {database}")
         database.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=database.parent) as temp:
             source = Path(temp) / "source"
-            subprocess.run([binaries[0], *ARGS, "--processors-threads=2", "--virtual-threads=2", "--output-dir", source],
+            subprocess.run([fixture_tool, *ARGS, "--fresh-keys", "--check-fresh-keys", "--processors-threads=2", "--virtual-threads=2", "--output-dir", source],
                            env={**os.environ, "TMPDIR": temp, "RAYON_NUM_THREADS": "2"}, check=True)
             source.rename(database)
     if not (database / "CURRENT").is_file():
         parser.error(f"missing RocksDB fixture at {database}")
 
+    if not args.generate:
+        with tempfile.TemporaryDirectory(dir=database.parent) as temp:
+            source = Path(temp) / "source"
+            shutil.copytree(database, source)
+            subprocess.run([fixture_tool, *ARGS, "--check-fresh-keys", "--input-dir", source],
+                           env={**os.environ, "TMPDIR": temp}, check=True)
+
     runs = [[] for _ in binaries]
+    devices = [set() for _ in binaries]
     tx_count = None
     cycle = 0
     while cycle == 0 or min(map(sum, runs)) < args.seconds:
-        order = range(len(binaries)) if cycle % 2 == 0 else reversed(range(len(binaries)))
+        # Rotate the starting build between pairs and reverse alternate cycles.
+        start = (cycle // 2) % len(binaries) if len(binaries) > 2 else 0
+        order = [(start + i) % len(binaries) for i in range(len(binaries))]
+        if cycle % 2:
+            order.reverse()
         for i in order:
-            header, body, transactions = replay(database, binaries[i])
+            header, body, transactions = replay(database, binaries[i], devices[i])
             if tx_count is not None and transactions != tx_count:
                 raise RuntimeError("Transaction count changed between replays")
             tx_count = transactions
@@ -77,11 +97,11 @@ def main():
         cycle += 1
 
     medians = [statistics.median(times) for times in runs]
-    for binary, median, times in zip(binaries, medians, runs):
-        print(f"{binary.name}: median {median:.6f}s, {BLOCKS / median:.1f} blocks/s, cumulative {sum(times):.3f}s")
-    if len(medians) == 2:
-        ratio = medians[0] / medians[1]
-        print(f"Candidate: {ratio:.3f}x throughput ({ratio - 1:+.1%}), {1 - 1 / ratio:.1%} lower elapsed time")
+    for binary, median, times, used in zip(binaries, medians, runs, devices):
+        print(f"{binary.name}: median {median:.6f}s, {BLOCKS / median:.1f} blocks/s, cumulative {sum(times):.3f}s, Schnorr verifier: {', '.join(sorted(used))}")
+    for candidate, median in zip(binaries[1:], medians[1:]):
+        ratio = medians[0] / median
+        print(f"Candidate {candidate.name}: {ratio:.3f}x throughput ({ratio - 1:+.1%}), {1 - 1 / ratio:.1%} lower elapsed time")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,4 @@
 use indexmap::IndexSet;
-use itertools::Itertools;
 use kaspa_consensus::consensus::Consensus;
 use kaspa_consensus::model::stores::virtual_state::VirtualStateStoreReader;
 use kaspa_consensus::params::Params;
@@ -16,10 +15,11 @@ use kaspa_consensus_core::tx::{
 use kaspa_consensus_core::utxo::utxo_view::UtxoView;
 use kaspa_core::trace;
 use kaspa_utils::sim::{Environment, Process, Resumption, Suspension};
-use rand::{Rng, rngs::StdRng};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, Exp};
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use std::cmp::max;
+use std::collections::HashMap;
 use std::iter::once;
 use std::sync::Arc;
 
@@ -75,6 +75,46 @@ impl TemplateTransactionSelector for OnetimeTxSelector {
     }
 }
 
+fn p2pk(key: secp256k1::XOnlyPublicKey) -> ScriptPublicKey {
+    let script = once(0x20).chain(key.serialize()).chain(once(0xac)).collect::<ScriptVec>();
+    ScriptPublicKey::new(0, script)
+}
+
+enum MinerWallet {
+    Shared { script: ScriptPublicKey, signer: secp256k1::Keypair },
+    Fresh { rng: Box<StdRng>, keys: HashMap<ScriptPublicKey, secp256k1::Keypair> },
+}
+
+impl MinerWallet {
+    fn next_script(&mut self) -> ScriptPublicKey {
+        match self {
+            Self::Shared { script, .. } => script.clone(),
+            Self::Fresh { rng, keys } => {
+                let signer = secp256k1::Keypair::new(secp256k1::SECP256K1, rng.as_mut());
+                let script = p2pk(signer.x_only_public_key().0);
+                keys.insert(script.clone(), signer);
+                script
+            }
+        }
+    }
+
+    fn owns(&self, script: &ScriptPublicKey) -> bool {
+        match self {
+            Self::Shared { script: own, .. } => own == script,
+            Self::Fresh { keys, .. } => keys.contains_key(script),
+        }
+    }
+
+    fn take_signer(&mut self, script: &ScriptPublicKey) -> Option<secp256k1::Keypair> {
+        match self {
+            Self::Shared { script: own, signer } => (own == script).then_some(*signer),
+            // Competing coinbases can contain the same miner reward. Retire the
+            // signing key even if a reorg or a second reward makes it spendable again.
+            Self::Fresh { keys, .. } => keys.remove(script),
+        }
+    }
+}
+
 pub struct Miner {
     // ID
     pub(super) id: u64,
@@ -83,9 +123,7 @@ pub struct Miner {
     pub(super) consensus: Arc<Consensus>,
     pub(super) params: Params,
 
-    // Miner data
-    miner_data: MinerData,
-    secret_key: secp256k1::SecretKey,
+    wallet: MinerWallet,
 
     // UTXO data related to this miner
     possible_unspent_outpoints: IndexSet<TransactionOutpoint>,
@@ -120,15 +158,15 @@ impl Miner {
         params: &Params,
         options: MinerOptions,
     ) -> Self {
-        let (schnorr_public_key, _) = pk.x_only_public_key();
-        let script_pub_key_script = once(0x20).chain(schnorr_public_key.serialize()).chain(once(0xac)).collect_vec(); // TODO: Use script builder when available to create p2pk properly
-        let script_pub_key_script_vec = ScriptVec::from_slice(&script_pub_key_script);
+        let wallet = MinerWallet::Shared {
+            script: p2pk(pk.x_only_public_key().0),
+            signer: secp256k1::Keypair::from_secret_key(secp256k1::SECP256K1, &sk),
+        };
         Self {
             id,
             consensus,
             params: params.clone(),
-            miner_data: MinerData::new(ScriptPublicKey::new(0, ScriptVec::from_slice(&script_pub_key_script_vec)), Vec::new()),
-            secret_key: sk,
+            wallet,
             possible_unspent_outpoints: IndexSet::new(),
             dist: Exp::new(bps * hashrate).unwrap(),
             rng: options.rng,
@@ -147,13 +185,21 @@ impl Miner {
         }
     }
 
+    pub(super) fn enable_fresh_keys(&mut self) {
+        if let MinerWallet::Shared { signer, .. } = &self.wallet {
+            // Keep key generation separate from sampling network and mining events.
+            self.wallet = MinerWallet::Fresh { rng: Box::new(StdRng::from_seed(signer.secret_bytes())), keys: HashMap::new() };
+        }
+    }
+
     fn build_new_block(&mut self, timestamp: u64) -> Block {
         let txs = self.build_txs();
         let nonce = self.id;
+        let miner_data = MinerData::new(self.wallet.next_script(), Vec::new());
         let session = self.consensus.acquire_session();
         let mut block_template = self
             .consensus
-            .build_block_template(self.miner_data.clone(), Box::new(OnetimeTxSelector::new(txs)), TemplateBuildMode::Standard)
+            .build_block_template(miner_data, Box::new(OnetimeTxSelector::new(txs)), TemplateBuildMode::Standard)
             .expect("simulation txs are selected in sync with virtual state and are expected to be valid");
         drop(session);
         block_template.block.header.timestamp = timestamp; // Use simulation time rather than real time
@@ -167,13 +213,17 @@ impl Miner {
         let virtual_state = virtual_read.state.get().unwrap();
         let virtual_utxo_view = &virtual_read.utxo_set;
         let multiple_outputs = self.possible_unspent_outpoints.len() < 5_000;
-        let schnorr_key = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &self.secret_key.secret_bytes()).unwrap();
+        let mut retired_outpoints = Vec::new();
         let mut mutable_txs = Vec::with_capacity(self.target_txs_per_block as usize);
         for &outpoint in &self.possible_unspent_outpoints {
             if mutable_txs.len() == self.target_txs_per_block as usize {
                 break;
             }
             let Some(entry) = self.get_spendable_entry(virtual_utxo_view, outpoint, virtual_state.daa_score) else {
+                continue;
+            };
+            let Some(signer) = self.wallet.take_signer(&entry.script_public_key) else {
+                retired_outpoints.push(outpoint);
                 continue;
             };
             let tx_index = mutable_txs.len() as u64;
@@ -184,17 +234,17 @@ impl Miner {
                 tx_index,
                 outpoint,
             });
-            let mut unsigned_tx = self.create_unsigned_tx(outpoint, entry.amount, multiple_outputs, lane);
+            let mut unsigned_tx = Self::create_unsigned_tx(&mut self.wallet, outpoint, entry.amount, multiple_outputs, lane);
             if self.long_payload {
                 unsigned_tx.payload = vec![0; 90_000];
             }
-            mutable_txs.push(MutableTransaction::with_entries(unsigned_tx, vec![entry]));
+            mutable_txs.push((MutableTransaction::with_entries(unsigned_tx, vec![entry]), signer));
         }
 
         let txs = mutable_txs
             .into_par_iter()
-            .map(|mutable_tx| {
-                let signed_tx = sign(mutable_tx, schnorr_key);
+            .map(|(mutable_tx, signer)| {
+                let signed_tx = sign(mutable_tx, signer);
                 let mass = self.mass_calculator.calc_contextual_masses(&signed_tx.as_verifiable()).unwrap().storage_mass;
                 signed_tx.tx.set_storage_mass(mass);
                 let mut signed_tx = signed_tx.tx;
@@ -203,7 +253,7 @@ impl Miner {
             })
             .collect::<Vec<_>>();
 
-        for outpoint in txs.iter().flat_map(|t| t.inputs.iter().map(|i| i.previous_outpoint)) {
+        for outpoint in retired_outpoints.into_iter().chain(txs.iter().flat_map(|t| t.inputs.iter().map(|i| i.previous_outpoint))) {
             self.possible_unspent_outpoints.swap_remove(&outpoint);
         }
         txs
@@ -226,7 +276,7 @@ impl Miner {
     }
 
     fn create_unsigned_tx(
-        &self,
+        wallet: &mut MinerWallet,
         outpoint: TransactionOutpoint,
         input_amount: u64,
         multiple_outputs: bool,
@@ -237,11 +287,11 @@ impl Miner {
             vec![TransactionInput::new(outpoint, vec![], 0, 0)],
             if multiple_outputs && input_amount > 4 {
                 vec![
-                    TransactionOutput::new(input_amount / 2, self.miner_data.script_public_key.clone()),
-                    TransactionOutput::new(input_amount / 2 - 1, self.miner_data.script_public_key.clone()),
+                    TransactionOutput::new(input_amount / 2, wallet.next_script()),
+                    TransactionOutput::new(input_amount / 2 - 1, wallet.next_script()),
                 ]
             } else {
-                vec![TransactionOutput::new(input_amount - 1, self.miner_data.script_public_key.clone())]
+                vec![TransactionOutput::new(input_amount - 1, wallet.next_script())]
             },
             0,
             subnetwork_id,
@@ -263,7 +313,7 @@ impl Miner {
     fn process_block(&mut self, block: Block, env: &mut Environment<Block>) -> Suspension {
         for tx in block.transactions.iter() {
             for (i, output) in tx.outputs.iter().enumerate() {
-                if output.script_public_key.eq(&self.miner_data.script_public_key) {
+                if self.wallet.owns(&output.script_public_key) {
                     if self.possible_unspent_outpoints.len() == self.max_cached_outpoints {
                         self.possible_unspent_outpoints.swap_remove_index(self.rng.gen_range(0..self.max_cached_outpoints));
                     }
@@ -306,6 +356,30 @@ impl Process<Block> for Miner {
             Resumption::Initial => self.sample_mining_interval(),
             Resumption::Scheduled => self.mine(env),
             Resumption::Message(block) => self.process_block(block, env),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_wallet_signs_with_each_outputs_own_key_only_once() {
+        let mut wallet = MinerWallet::Fresh { rng: Box::new(StdRng::seed_from_u64(11)), keys: HashMap::new() };
+        let reward = wallet.next_script();
+        let tx = Miner::create_unsigned_tx(&mut wallet, TransactionOutpoint::EMPTY, 100, true, SUBNETWORK_ID_NATIVE);
+        let first = &tx.outputs[0].script_public_key;
+        let second = &tx.outputs[1].script_public_key;
+        assert_ne!(first, second);
+        assert_ne!(first, &reward);
+        assert_ne!(second, &reward);
+        for script in [second, &reward, first] {
+            assert!(wallet.owns(script));
+            let signer = wallet.take_signer(script).unwrap();
+            assert_eq!(p2pk(signer.x_only_public_key().0), *script);
+            assert!(!wallet.owns(script));
+            assert!(wallet.take_signer(script).is_none());
         }
     }
 }

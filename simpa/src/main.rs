@@ -43,6 +43,7 @@ use simpa::simulator::network::KaspaNetworkSimulator;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 mod blocks_json;
+mod fresh_keys;
 
 /// Kaspa Network Simulator
 #[derive(Parser, Debug)]
@@ -59,6 +60,14 @@ struct Args {
     /// Number of miners
     #[arg(short, long, default_value_t = 1)]
     miners: u64,
+
+    /// Generate a fresh P2PK key for each ordinary output and each block reward address; sign at most once per key
+    #[arg(long)]
+    fresh_keys: bool,
+
+    /// Check all signing keys and newly allocated addresses in the archived DAG and exit before replay
+    #[arg(long, conflicts_with = "test_pruning")]
+    check_fresh_keys: bool,
 
     /// Target transactions per block
     #[arg(short, long, default_value_t = 200)]
@@ -266,7 +275,8 @@ fn main_impl(mut args: Args) {
         (consensus, lifetime)
     } else {
         let until = if args.target_blocks.is_none() { config.genesis.timestamp + args.sim_time * 1000 } else { u64::MAX }; // milliseconds
-        let mut sim = KaspaNetworkSimulator::new(args.delay, args.bps, args.target_blocks, config.clone(), args.output_dir);
+        let mut sim = KaspaNetworkSimulator::new(args.delay, args.bps, args.target_blocks, config.clone(), args.output_dir)
+            .with_fresh_keys(args.fresh_keys);
         let (consensus, handles, lifetime) = sim
             .init(
                 args.miners,
@@ -328,6 +338,12 @@ fn main_impl(mut args: Args) {
             }
         }
 
+        drop(consensus);
+        return;
+    }
+
+    if args.check_fresh_keys {
+        fresh_keys::check(&consensus, &config);
         drop(consensus);
         return;
     }
