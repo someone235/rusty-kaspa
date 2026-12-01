@@ -11,6 +11,9 @@ use kaspa_txscript::{
 
 use kaspa_consensus_core::{KType, mass::MassCalculator};
 
+// The accelerator can prepare multiple incoming body batches ahead of virtual validation.
+const SIGNATURE_CACHE_ENTRIES: u64 = if cfg!(feature = "cuda-schnorr") { 32_768 } else { 10_000 };
+
 #[derive(Clone)]
 pub struct TransactionValidator {
     max_tx_inputs: usize,
@@ -48,7 +51,7 @@ impl TransactionValidator {
             coinbase_payload_script_public_key_max_len,
             coinbase_maturity,
             ghostdag_k,
-            sig_cache: Cache::with_counters(10_000, counters),
+            sig_cache: Cache::with_counters(SIGNATURE_CACHE_ENTRIES, counters),
             mass_calculator,
             mass_per_sig_op,
         }
@@ -72,7 +75,7 @@ impl TransactionValidator {
             coinbase_payload_script_public_key_max_len,
             coinbase_maturity,
             ghostdag_k,
-            sig_cache: Cache::with_counters(10_000, counters),
+            sig_cache: Cache::with_counters(SIGNATURE_CACHE_ENTRIES, counters),
             mass_calculator: MassCalculator::new(0, 0, 0),
             mass_per_sig_op: 0,
         }

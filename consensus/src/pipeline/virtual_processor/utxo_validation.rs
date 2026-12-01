@@ -1,4 +1,4 @@
-use super::{VirtualStateProcessor, bounds::SeqCommitBounds};
+use super::{VirtualStateProcessor, bounds::SeqCommitBounds, processor::ChainCommits};
 // Variants are imported from the concrete enum: `crate::errors::RuleError` is a type
 // alias (hasher pinned), and variants cannot be `use`d through a type alias.
 use crate::{
@@ -44,6 +44,7 @@ use kaspa_core::{info, trace};
 use kaspa_database::prelude::PreparedValue;
 use kaspa_hashes::Hash;
 use kaspa_muhash::MuHash;
+use kaspa_smt_store::processor::ChainBranchAbsences;
 use kaspa_utils::{mem_size::MemSizeEstimator, refs::Refs};
 
 use crate::model::services::seq_commit_accessor::SeqCommitAccessor;
@@ -429,6 +430,7 @@ impl VirtualStateProcessor {
                             (entry.script_public_key.script().len() == 34).then_some(entry)
                         })
                         .collect();
+                    validator.preverify_p2pk_batch(&txs[1..], &entries);
                     let mut signatures_cached = true;
                     let mut inputs_and_fees = Vec::new();
                     for (tx, entry) in txs[1..].iter().zip(&entries) {
@@ -710,6 +712,8 @@ impl VirtualStateProcessor {
         selected_parent_utxo_view: &V,
         header: &Header,
         prepared: Option<&PreparedBlock>,
+        chain_absences: &mut ChainBranchAbsences,
+        commits: &ChainCommits,
     ) -> BlockProcessResult<Option<kaspa_smt_store::processor::SmtBuild>> {
         // Verify header UTXO commitment
         let expected_commitment = ctx.multiset_hash.finalize();
@@ -719,7 +723,7 @@ impl VirtualStateProcessor {
         trace!("correct commitment: {}, {}", header.hash, expected_commitment);
 
         // KIP-21: compute seq_commit from SMT lane processing
-        let (expected_accepted_id_merkle_root, smt_build) = self.recompute_seq_commit(ctx, header)?;
+        let (expected_accepted_id_merkle_root, smt_build) = self.recompute_seq_commit(ctx, header, chain_absences, commits)?;
         let smt_build = Some(smt_build);
 
         // Verify header accepted_id_merkle_root
@@ -739,7 +743,7 @@ impl VirtualStateProcessor {
         )?;
 
         // Verify the header pruning point
-        let reply = self.verify_header_pruning_point(header, ctx.ghostdag_data.to_compact())?;
+        let reply = self.verify_header_pruning_point(header, ctx.ghostdag_data.to_compact(), commits)?;
         ctx.pruning_sample_from_pov = Some(reply.pruning_sample);
 
         // Verify the first parent is the selected parent
@@ -797,8 +801,10 @@ impl VirtualStateProcessor {
         &self,
         header: &Header,
         ghostdag_data: CompactGhostdagData,
+        commits: &ChainCommits,
     ) -> BlockProcessResult<PruningPointReply> {
-        let reply = self.pruning_point_manager.expected_header_pruning_point(ghostdag_data);
+        let reply =
+            self.pruning_point_manager.expected_header_pruning_point_with_samples(ghostdag_data, |hash| commits.pruning_sample(hash));
         if reply.pruning_point != header.pruning_point {
             return Err(WrongHeaderPruningPoint(reply.pruning_point, header.pruning_point));
         }
@@ -1085,6 +1091,7 @@ impl VirtualStateProcessor {
         parent_blue_score: u64,
         selected_parent: Hash,
         parent_seq_commit: Hash,
+        commits: &ChainCommits,
     ) -> Vec<ResolvedLaneUpdate> {
         use kaspa_seq_commit::hashing::{activity_digest_lane, lane_key, lane_tip_next};
         use kaspa_seq_commit::types::LaneTipInput;
@@ -1099,14 +1106,16 @@ impl VirtualStateProcessor {
             // Look up an existing canonical lane tip in [current - F, parent]:
             // the current block supplies the lower cutoff, while target=parent filters
             // anticone entries at (parent, current] at the seek level.
-            let existing = self.smt_stores.get_lane(lk, read_bounds, |bh| self.is_smt_canonical(bh, selected_parent));
+            let existing = commits.lane_version(&lk, read_bounds).or_else(|| {
+                self.smt_stores.get_lane(lk, read_bounds, |bh| self.is_smt_canonical(bh, selected_parent)).map(|v| *v.data())
+            });
             // A lane at the window boundary (bs = current - F - 1) is invisible here
             // even though it was active in the parent's window. This is correct: from
             // the current block's POV the lane expired, so a re-touch is a re-activation
             // anchored on parent_seq_commit. The matching expire in `expire_stale_lanes`
             // and this is_new=true cancel in the active_lanes_count arithmetic.
             let is_new = existing.is_none();
-            let parent_ref = existing.map(|v| *v.data()).unwrap_or(parent_seq_commit);
+            let parent_ref = existing.unwrap_or(parent_seq_commit);
 
             let new_tip = lane_tip_next(&LaneTipInput { parent_ref: &parent_ref, lane_key: &lk, activity_digest: &ad, context_hash });
 
@@ -1132,6 +1141,8 @@ impl VirtualStateProcessor {
         selected_parent: Hash,
         inactivity_shortcut_block: Hash,
         inactivity_shortcut: Hash,
+        commits: &ChainCommits,
+        chain: Option<(Hash, &mut ChainBranchAbsences)>,
     ) -> (Hash, kaspa_smt_store::processor::SmtBuild) {
         use kaspa_seq_commit::hashing::{activity_root_hash, miner_payload_root, seq_commit, seq_state_root};
         use kaspa_seq_commit::types::{SeqCommitInput, SeqState};
@@ -1143,7 +1154,7 @@ impl VirtualStateProcessor {
             SmtProcessor::new(&self.smt_stores, current_blue_score, bounds.selected_parent_read_bounds(), parent.lanes_root);
 
         // 2. Expire stale lanes (scans [parent-F, current-F) for lanes with no newer version)
-        let expired_count = self.expire_stale_lanes(&mut proc, bounds, selected_parent);
+        let expired_count = self.expire_stale_lanes(&mut proc, bounds, commits, selected_parent);
 
         // 3. Apply lane updates.
         // A lane at the boundary (bs = current-F-1) gets both expired (step 2) and re-added
@@ -1159,7 +1170,18 @@ impl VirtualStateProcessor {
         }
 
         // 4. Build SMT (skips entirely when no pending leaves: no expirations, no touches)
-        let mut build = proc.build(|bh| self.is_smt_canonical(bh, selected_parent)).unwrap();
+        let canonical = |bh| self.is_smt_canonical(bh, selected_parent);
+        let mut build = match chain {
+            Some((hash, cache)) => proc.build_for_chain(
+                selected_parent,
+                hash,
+                cache,
+                |key| commits.branch_version(key, bounds.selected_parent_read_bounds()),
+                canonical,
+            ),
+            None => proc.build(canonical),
+        }
+        .unwrap();
 
         // 5. Compute final hash: activity_root -> state_root -> seq_commit.
         let payload_root = miner_payload_root(miner_payload_leaves.into_iter());
@@ -1183,6 +1205,8 @@ impl VirtualStateProcessor {
         &self,
         ctx: &mut UtxoProcessingContext,
         header: &Header,
+        chain_absences: &mut ChainBranchAbsences,
+        commits: &ChainCommits,
     ) -> BlockProcessResult<(Hash, kaspa_smt_store::processor::SmtBuild)> {
         use kaspa_seq_commit::hashing::mergeset_context_hash;
         use kaspa_seq_commit::types::MergesetContext;
@@ -1191,7 +1215,8 @@ impl VirtualStateProcessor {
         let parent_header = self.headers_store.get_header(selected_parent).unwrap();
         let current_blue_score = ctx.ghostdag_data.blue_score;
 
-        let inactivity_shortcut_block = self.compute_inactivity_shortcut_block(&ctx.ghostdag_data);
+        let inactivity_shortcut_block = self
+            .compute_shortcut_with_parent(&ctx.ghostdag_data, commits.smt(selected_parent).map(|smt| smt.inactivity_shortcut_block));
         let context_hash = mergeset_context_hash(&MergesetContext {
             timestamp: parent_header.timestamp,
             daa_score: header.daa_score,
@@ -1208,8 +1233,12 @@ impl VirtualStateProcessor {
             parent_header.blue_score,
             selected_parent,
             parent_seq_commit,
+            commits,
         );
-        let (parent_lanes_root, parent_active_lanes) = self.get_parent_lanes_root_and_count(selected_parent, parent_header.blue_score);
+        let (parent_lanes_root, parent_active_lanes) = commits
+            .smt(selected_parent)
+            .map(|s| (s.root, s.active_lanes_count))
+            .unwrap_or_else(|| self.get_parent_lanes_root_and_count(selected_parent, parent_header.blue_score));
         let parent_state = ParentBlockSeqState {
             seq_commit: parent_seq_commit,
             blue_score: parent_header.blue_score,
@@ -1226,6 +1255,8 @@ impl VirtualStateProcessor {
             selected_parent,
             inactivity_shortcut_block,
             inactivity_shortcut,
+            commits,
+            Some((header.hash, chain_absences)),
         );
 
         Ok((hash, build))

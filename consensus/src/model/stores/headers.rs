@@ -146,6 +146,16 @@ impl DbHeadersStore {
         if self.has(hash)? {
             return Err(StoreError::HashAlreadyExists(hash));
         }
+        self.write_batch(batch, hash, header, block_level)
+    }
+
+    pub(crate) fn write_batch(
+        &self,
+        batch: &mut WriteBatch,
+        hash: Hash,
+        header: Arc<Header>,
+        block_level: BlockLevel,
+    ) -> StoreResult<()> {
         self.headers_access.write(BatchDbWriter::new(batch), hash, HeaderWithBlockLevel { header: header.clone(), block_level })?;
         self.compact_headers_access.write(BatchDbWriter::new(batch), hash, header.as_ref().into())?;
         Ok(())

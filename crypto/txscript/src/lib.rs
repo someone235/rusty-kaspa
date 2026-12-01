@@ -66,6 +66,10 @@ pub use crate::seq_commit_accessor::SeqCommitAccessor;
 pub use standard::*;
 
 mod schnorr;
+pub use schnorr::{
+    SchnorrCheck, preverify_schnorr_on_device, schnorr_accelerator_unavailable, start_schnorr_accelerator,
+    verify_and_cache_schnorr_signatures,
+};
 
 pub mod seq_commit_accessor;
 
@@ -121,7 +125,7 @@ fn parse_schnorr_key(key: &[u8]) -> Result<([u8; 32], secp256k1::XOnlyPublicKey)
         {
             return Ok(cached);
         }
-        let parsed = (*bytes, secp256k1::XOnlyPublicKey::from_slice(bytes)?);
+        let parsed = (*bytes, schnorr::parse_key(bytes)?);
         last_key.set(Some(parsed));
         Ok(parsed)
     })
@@ -898,8 +902,16 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         F: FnOnce(&Reused) -> Hash,
     {
         self.consume_sig_op_cost(1)?;
-        let (key_bytes, pk) = parse_schnorr_key(key).map_err(|e| TxScriptError::InvalidPubkey(map_secp_error(e)))?;
-        let sig = secp256k1::schnorr::Signature::from_slice(sig).map_err(|e| TxScriptError::InvalidSignature(map_secp_error(e)))?;
+        let invalid_key = |e| TxScriptError::InvalidPubkey(map_secp_error(e));
+        let key_bytes: [u8; 32] = key.try_into().map_err(|_| invalid_key(secp256k1::Error::InvalidPublicKey))?;
+        let sig = match secp256k1::schnorr::Signature::from_slice(sig) {
+            Ok(signature) => signature,
+            Err(e) => {
+                // Preserve the public-key error when both encodings are malformed.
+                parse_schnorr_key(&key_bytes).map_err(invalid_key)?;
+                return Err(TxScriptError::InvalidSignature(map_secp_error(e)));
+            }
+        };
         let msg_hash = msg_hash(self.reused_values);
         let secp_msg = secp256k1::Message::from_digest(msg_hash.into());
         let sig_cache_key =
@@ -908,6 +920,8 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         if let Some(valid) = self.sig_cache.get(&sig_cache_key) {
             Ok(valid)
         } else {
+            // A cache entry already validated this exact key encoding. Decompress only on a miss.
+            let (_, pk) = parse_schnorr_key(&key_bytes).map_err(invalid_key)?;
             let valid = schnorr::verify(&sig, &secp_msg, &pk, &key_bytes);
             self.sig_cache.insert(sig_cache_key, valid);
             Ok(valid)
@@ -2252,6 +2266,25 @@ mod tests {
         .execute();
         assert_eq!(result, Ok(()));
         Ok(())
+    }
+
+    #[test]
+    fn malformed_schnorr_inputs_preserve_pubkey_error_precedence() {
+        let cache = Cache::new(8);
+        let reused = SigHashReusedValuesUnsync::new();
+        let mut vm = TxScriptEngine::<VerifiableTransactionMock, _>::from_script(
+            &[],
+            &reused,
+            &cache,
+            EngineFlags { sigop_script_units: 0.into() },
+        );
+        let invalid_key = TxScriptError::InvalidPubkey(Secp256k1Error::InvalidPublicKey);
+        assert_eq!(vm.check_schnorr_signature_with_msg_hash(&[0xff; 32], &[0; 63], |_| unreachable!()), Err(invalid_key.clone()));
+        assert_eq!(vm.check_schnorr_signature_with_msg_hash(&[0xff; 31], &[0; 64], |_| unreachable!()), Err(invalid_key));
+        assert_eq!(
+            vm.check_schnorr_signature_with_msg_hash(&secp256k1::constants::GENERATOR_X, &[0; 63], |_| unreachable!()),
+            Err(TxScriptError::InvalidSignature(Secp256k1Error::InvalidSignature))
+        );
     }
 
     #[test]

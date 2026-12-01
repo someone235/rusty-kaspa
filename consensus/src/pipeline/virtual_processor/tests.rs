@@ -518,3 +518,98 @@ async fn inactivity_shortcut_advances_one_block_per_chain_step() {
         assert_eq!(ctx.consensus.smt_block_metadata(hash).inactivity_shortcut_block(), expected, "block index {i}");
     }
 }
+
+#[tokio::test]
+async fn grouped_chain_states_match_individual_commits_across_finality_and_disqualification() {
+    use crate::model::stores::{
+        acceptance_data::{AcceptanceDataStoreReader, DbAcceptanceDataStore},
+        pruning_samples::{DbPruningSamplesStore, PruningSamplesStoreReader},
+        smt_metadata::DbSmtMetadataStore,
+        statuses::{DbStatusesStore, StatusesStoreReader},
+        utxo_diffs::{DbUtxoDiffsStore, UtxoDiffsStoreReader},
+        utxo_multisets::{DbUtxoMultisetsStore, UtxoMultisetsStoreReader},
+    };
+    use kaspa_database::{
+        create_temp_db,
+        prelude::{CachePolicy, ConnBuilder},
+    };
+    use kaspa_smt_store::processor::{SmtReadBounds, SmtStores};
+    use std::thread;
+
+    let config = ConfigBuilder::new(MAINNET_PARAMS).skip_proof_of_work().edit_consensus_params(|p| p.finality_depth = 13).build();
+    let mut reference = TestContext::new(TestConsensus::new(&config));
+    let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+    let (sender, _receiver) = async_channel::unbounded();
+    let candidate = TestConsensus::with_db(db.clone(), &config, sender);
+    let consensus = candidate.consensus_clone();
+    let header = consensus.header_processor.clone();
+    let body = consensus.body_processor.clone();
+    let mut handles = vec![thread::spawn(move || header.worker()), thread::spawn(move || body.worker())];
+
+    let mut valid = Vec::new();
+    let mut futures = Vec::new();
+    for _ in 0..79 {
+        reference.build_block_template_row(0..1).validate_and_insert_row().await;
+        let hash = reference.consensus.get_sink();
+        let block = reference.consensus.get_block(hash).unwrap();
+        futures.push(candidate.validate_and_insert_block(block));
+        valid.push(hash);
+    }
+    // The first bad commitment ends the final partial group. Its descendant inherits disqualification.
+    // The reference builder's invalid block helper constructs well-formed headers and bodies.
+    let mut invalid = Vec::new();
+    let mut parent = *valid.last().unwrap();
+    for _ in 0..2 {
+        let hash = reference.build_and_insert_disqualified_chain(vec![parent], 1).await;
+        futures.push(candidate.validate_and_insert_block(reference.consensus.get_block(hash).unwrap()));
+        invalid.push(hash);
+        parent = hash;
+    }
+
+    let mut virtual_results = Vec::new();
+    for f in futures {
+        assert_eq!(f.block_task.await.unwrap(), BlockStatus::StatusUTXOPendingVerification);
+        virtual_results.push(f.virtual_state_task);
+    }
+    // All bodies are durable; starting virtual now guarantees a contiguous multi-block walk.
+    let processor = consensus.virtual_processor.clone();
+    handles.push(thread::spawn(move || processor.worker()));
+    for result in virtual_results {
+        result.await.unwrap();
+    }
+    candidate.shutdown(handles);
+
+    let cold = CachePolicy::Empty;
+    let statuses = DbStatusesStore::new(db.clone(), cold);
+    let diffs = DbUtxoDiffsStore::new(db.clone(), cold);
+    let acceptance = DbAcceptanceDataStore::new(db.clone(), cold);
+    let multisets = DbUtxoMultisetsStore::new(db.clone(), cold);
+    let samples = DbPruningSamplesStore::new(db.clone(), cold);
+    let metadata = DbSmtMetadataStore::new(db.clone(), cold);
+    let smt = SmtStores::new(db.clone(), 1, 1);
+    let expected = &reference.consensus.consensus_clone().storage;
+    for hash in valid {
+        assert_eq!(statuses.get(hash).unwrap(), BlockStatus::StatusUTXOValid);
+        assert_eq!(diffs.get(hash).unwrap(), expected.utxo_diffs_store.get(hash).unwrap());
+        assert_eq!(
+            bincode::serialize(&acceptance.get(hash).unwrap()).unwrap(),
+            bincode::serialize(&expected.acceptance_data_store.get(hash).unwrap()).unwrap()
+        );
+        assert_eq!(multisets.get(hash).unwrap().finalize(), expected.utxo_multisets_store.get(hash).unwrap().finalize());
+        assert_eq!(
+            samples.pruning_sample_from_pov(hash).unwrap(),
+            expected.pruning_samples_store.pruning_sample_from_pov(hash).unwrap()
+        );
+        assert_eq!(metadata.get(hash).unwrap(), reference.consensus.smt_block_metadata(hash));
+        let blue = reference.consensus.get_header(hash).unwrap().blue_score;
+        let bounds = SmtReadBounds::for_pov(blue, config.finality_depth());
+        let canonical = |h| reference.consensus.reachability_service().is_chain_ancestor_of(h, hash);
+        assert_eq!(smt.get_lanes_root(bounds, canonical), expected.smt_stores.get_lanes_root(bounds, canonical));
+    }
+    for hash in invalid {
+        assert_eq!(statuses.get(hash).unwrap(), BlockStatus::StatusDisqualifiedFromChain);
+        assert!(diffs.get(hash).is_err());
+        assert!(acceptance.get(hash).is_err());
+        assert!(metadata.get(hash).is_err());
+    }
+}

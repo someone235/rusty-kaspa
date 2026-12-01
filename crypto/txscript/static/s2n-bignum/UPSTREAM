@@ -1,0 +1,4 @@
+Source: https://github.com/awslabs/s2n-bignum
+Revision: 67f472f3217d5b734e1e7a05d4cbc1477e7eec38
+Files copied unmodified from x86/secp256k1, x86/generic, and include.
+The corresponding HOL Light proofs are in x86/proofs at the same revision.

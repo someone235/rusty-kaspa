@@ -1,6 +1,9 @@
 use crate::constants::{MAX_SOMPI, SEQUENCE_LOCK_TIME_DISABLED, SEQUENCE_LOCK_TIME_MASK};
 use kaspa_consensus_core::{
-    hashing::sighash::{SigHashReusedValuesSync, SigHashReusedValuesUnsync},
+    hashing::{
+        sighash::{SigHashReusedValuesSync, SigHashReusedValuesUnsync, calc_schnorr_signature_hash},
+        sighash_type::SigHashType,
+    },
     mass::Gram,
     tx::{PopulatedTransaction, Transaction, TransactionInput, UtxoEntry, VerifiableTransaction},
 };
@@ -172,6 +175,34 @@ impl TransactionValidator {
         let flags: EngineFlags = EngineFlags { sigop_script_units: Gram(self.mass_per_sig_op).into() };
 
         check_scripts(tx, ctx, flags)
+    }
+
+    /// Verify independent, standard P2PK signature equations together. The VM still
+    /// executes each script with the authoritative UTXO, flags and script-unit limit.
+    pub(crate) fn preverify_p2pk_batch(&self, transactions: &[Transaction], entries: &[Option<UtxoEntry>]) {
+        let checks: smallvec::SmallVec<[_; 16]> =
+            transactions.iter().zip(entries).filter_map(|(tx, entry)| Self::p2pk_check(tx, entry.as_ref()?)).collect();
+        kaspa_txscript::verify_and_cache_schnorr_signatures(&checks, &self.sig_cache);
+    }
+
+    pub(crate) fn p2pk_check(tx: &Transaction, entry: &UtxoEntry) -> Option<kaspa_txscript::SchnorrCheck> {
+        let [input] = tx.inputs.as_slice() else { return None };
+        let script = &input.signature_script;
+        if script.len() != 66 || script[0] != OpData65 || ScriptClass::from_script(&entry.script_public_key) != ScriptClass::PubKey {
+            return None;
+        }
+        let kind = SigHashType::from_u8(script[65]).ok()?;
+        let populated = PopulatedTransaction::new(tx, vec![entry.clone()]);
+        Some(kaspa_txscript::SchnorrCheck {
+            key: entry.script_public_key.script()[1..33].try_into().unwrap(),
+            message: calc_schnorr_signature_hash(&populated, 0, kind, &SigHashReusedValuesUnsync::new()).into(),
+            signature: script[1..65].try_into().unwrap(),
+        })
+    }
+
+    #[cfg(feature = "cuda-schnorr")]
+    pub(crate) fn preverify_on_device(&self, checks: &[kaspa_txscript::SchnorrCheck]) {
+        kaspa_txscript::preverify_schnorr_on_device(checks, &self.sig_cache);
     }
 
     /// Warm the signature cache for a standard Schnorr spend with a candidate previous output.

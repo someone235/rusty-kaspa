@@ -67,6 +67,7 @@ serde_with.workspace = true
 toml = "0.8.10"
 
 [features]
+cuda-schnorr = ["kaspa-consensus/cuda-schnorr"]
 heap = ["dhat", "kaspa-alloc/heap"]
 devnet-prealloc = ["kaspa-consensus/devnet-prealloc"]
 semaphore-trace = ["kaspa-utils/semaphore-trace"]

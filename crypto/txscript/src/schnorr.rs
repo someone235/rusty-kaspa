@@ -1,9 +1,120 @@
-//! Fixed-base acceleration for repeated BIP340 verification keys.
+//! Individual BIP340 signature verification, including fixed-base precomputation for repeated keys.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod adx;
+
 use parking_lot::{Mutex, RwLock};
 use secp256k1::{Message, Parity, PublicKey, XOnlyPublicKey, constants, schnorr::Signature};
 use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
 use std::{cell::Cell, sync::LazyLock};
+
+#[cfg(all(feature = "cuda-schnorr", target_os = "linux", target_arch = "x86_64", not(miri)))]
+mod cuda;
+
+/// Begin optional CUDA initialization on a background thread. Repeated calls share the worker.
+pub fn start_schnorr_accelerator() {
+    #[cfg(all(feature = "cuda-schnorr", target_os = "linux", target_arch = "x86_64", not(miri)))]
+    cuda::start();
+}
+
+/// Whether bulk validation should skip all device work on this process.
+pub fn schnorr_accelerator_unavailable() -> bool {
+    #[cfg(all(feature = "cuda-schnorr", target_os = "linux", target_arch = "x86_64", not(miri)))]
+    return cuda::unavailable();
+    #[cfg(not(all(feature = "cuda-schnorr", target_os = "linux", target_arch = "x86_64", not(miri))))]
+    true
+}
+
+/// Warm the VM cache with exact, valid signatures verified by an available CUDA device.
+/// Every cache miss follows the VM's ordinary individual signature verification path.
+pub fn preverify_schnorr_on_device(checks: &[SchnorrCheck], cache: &super::caches::Cache<super::SigCacheKey, bool>) {
+    #[cfg(all(feature = "cuda-schnorr", target_os = "linux", target_arch = "x86_64", not(miri)))]
+    cuda::preverify(checks, cache);
+    #[cfg(not(all(feature = "cuda-schnorr", target_os = "linux", target_arch = "x86_64", not(miri))))]
+    let _ = (checks, cache);
+}
+
+pub(super) fn parse_key(bytes: &[u8; 32]) -> Result<XOnlyPublicKey, secp256k1::Error> {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if adx::supported() {
+        return adx::parse_key(bytes);
+    }
+    XOnlyPublicKey::from_slice(bytes)
+}
+
+/// An individual BIP340 signature, the 32-byte digest it signs, and its x-only public key.
+#[derive(Clone, Copy)]
+pub struct SchnorrCheck {
+    pub key: [u8; 32],
+    pub message: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+struct ParsedCheck<'a> {
+    check: &'a SchnorrCheck,
+    key: XOnlyPublicKey,
+    signature: Signature,
+    message: Message,
+}
+
+impl SchnorrCheck {
+    fn cache_key(&self) -> super::SigCacheKey {
+        super::SigCacheKey {
+            signature: super::Signature::Secp256k1(Signature::from_slice(&self.signature).expect("64-byte Schnorr signature")),
+            pub_key: super::PublicKey::Schnorr(self.key),
+            message: Message::from_digest(self.message),
+        }
+    }
+}
+
+/// Verify individual, fully specified checks and publish their exact results for subsequent
+/// script execution. Ill-formed public keys stay out of the cache so the VM reports its
+/// ordinary public-key decoding error.
+pub fn verify_and_cache_schnorr_signatures(checks: &[SchnorrCheck], cache: &super::caches::Cache<super::SigCacheKey, bool>) {
+    for group in checks.chunks(32) {
+        let mut pending: Vec<_> = group
+            .iter()
+            .filter_map(|check| {
+                if cache.get(&check.cache_key()).is_some() {
+                    return None;
+                }
+                let (_, key) = super::parse_schnorr_key(&check.key).ok()?;
+                Some(ParsedCheck {
+                    check,
+                    key,
+                    signature: Signature::from_slice(&check.signature).expect("64-byte Schnorr signature"),
+                    message: Message::from_digest(check.message),
+                })
+            })
+            .collect();
+        if let Some(table) = ACTIVE.read().as_ref() {
+            pending.retain(|item| {
+                if table.encoding == item.check.key {
+                    cache.insert(item.check.cache_key(), table.verify(&item.message, &item.signature));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if pending.len() >= 2 && adx::supported() {
+            let results = adx::verify_many(&pending);
+            for (item, accelerated) in pending.iter().zip(results) {
+                let valid = accelerated.unwrap_or_else(|| item.signature.verify(&item.message, &item.key).is_ok());
+                if valid {
+                    record_cold_success(&item.key, &item.check.key);
+                }
+                cache.insert(item.check.cache_key(), valid);
+            }
+            continue;
+        }
+        for item in pending {
+            let valid = verify(&item.signature, &item.message, &item.key, &item.check.key);
+            cache.insert(item.check.cache_key(), valid);
+        }
+    }
+}
 
 /// Row i contains 1..=255 times 256^i times a fixed point. The 32 rows cover every 256-bit scalar.
 struct Multiples(Box<[PublicKey]>);
@@ -163,16 +274,24 @@ pub(crate) fn verify(signature: &Signature, message: &Message, key: &XOnlyPublic
     {
         return table.verify(message, signature);
     }
-    if signature.verify(message, key).is_err() {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let accelerated = adx::try_verify(signature, message, key, encoding);
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    let accelerated: Option<bool> = None;
+    if !accelerated.unwrap_or_else(|| signature.verify(message, key).is_ok()) {
         return false;
     }
 
+    record_cold_success(key, encoding);
+    true
+}
+
+fn record_cold_success(key: &XOnlyPublicKey, encoding: &[u8; 32]) {
     if sample_success() && ADMISSION.lock().admit(encoding) {
         let table = RepeatedKey::with_generator(*key);
         *ACTIVE.write() = Some(table);
         ADMISSION.lock().building = false;
     }
-    true
 }
 
 #[cfg(test)]
@@ -200,6 +319,52 @@ mod tests {
             let signature: Signature = signature.parse().unwrap();
             assert_eq!(signature.verify(&message, &key).is_ok(), expected, "libsecp vector {index}");
             assert_eq!(table.verify(&message, &signature), expected, "table vector {index}");
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            if let Some(valid) = adx::try_verify(&signature, &message, &key, &key.serialize()) {
+                assert_eq!(valid, expected, "ADX vector {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_checks_populate_only_the_exact_tuples_and_leave_invalid_keys_to_the_vm() {
+        let secp = Secp256k1::new();
+        let mut checks = Vec::new();
+        for i in 0..83u32 {
+            let seed = Sha256::digest(i.to_le_bytes());
+            let pair = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&seed).unwrap());
+            let key = pair.x_only_public_key().0.serialize();
+            let mut message: [u8; 32] = Sha256::digest(seed).into();
+            let mut signature = secp.sign_schnorr_no_aux_rand(&Message::from_digest(message), &pair).serialize();
+            if i % 5 == 1 {
+                message[0] ^= 1;
+            }
+            if i % 5 == 2 {
+                signature[32..].copy_from_slice(&constants::CURVE_ORDER);
+            }
+            if i % 5 == 3 {
+                signature[0] ^= 1;
+            }
+            checks.push(SchnorrCheck { key, message, signature });
+        }
+        checks[19].key = [0xff; 32];
+        checks.push(checks[0]); // duplicate tuple in a different group
+        let cache = crate::caches::Cache::new(64_000);
+        verify_and_cache_schnorr_signatures(&[], &cache);
+        // Mix cache hits with signatures from previously unseen keys.
+        verify_and_cache_schnorr_signatures(&checks[..5], &cache);
+        for _ in 0..2 {
+            verify_and_cache_schnorr_signatures(&checks, &cache);
+            for check in &checks {
+                let native = XOnlyPublicKey::from_slice(&check.key).ok().map(|key| {
+                    Signature::from_slice(&check.signature).unwrap().verify(&Message::from_digest(check.message), &key).is_ok()
+                });
+                if native.is_some() && cache.get(&check.cache_key()).is_none() {
+                    // A collision can evict a prior tuple even with a large cache.
+                    verify_and_cache_schnorr_signatures(std::slice::from_ref(check), &cache);
+                }
+                assert_eq!(cache.get(&check.cache_key()), native);
+            }
         }
     }
 

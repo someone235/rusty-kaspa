@@ -103,11 +103,20 @@ impl<
     ///     2. All chain ancestors of B up to the pruning point are expected to have a
     ///        `pruning_sample_from_pov` store entry    
     pub fn expected_header_pruning_point(&self, ghostdag_data: CompactGhostdagData) -> PruningPointReply {
+        self.expected_header_pruning_point_with_samples(ghostdag_data, |_| None)
+    }
+
+    pub(crate) fn expected_header_pruning_point_with_samples(
+        &self,
+        ghostdag_data: CompactGhostdagData,
+        pending: impl Fn(Hash) -> Option<Hash>,
+    ) -> PruningPointReply {
         //
         // Note that past pruning samples are only assumed to have a header store entry and a pruning sample
         // store entry, se we only use these stores here (and specifically do not use the ghostdag store)
         //
 
+        let read_sample = |hash| pending(hash).unwrap_or_else(|| self.pruning_samples_store.pruning_sample_from_pov(hash).unwrap());
         let pruning_depth = self.pruning_depth;
         let finality_depth = self.finality_depth;
 
@@ -116,8 +125,7 @@ impl<
         let pruning_sample = if ghostdag_data.selected_parent == self.genesis_hash {
             self.genesis_hash
         } else {
-            let selected_parent_pruning_sample =
-                self.pruning_samples_store.pruning_sample_from_pov(ghostdag_data.selected_parent).unwrap();
+            let selected_parent_pruning_sample = read_sample(ghostdag_data.selected_parent);
             let selected_parent_pruning_sample_blue_score = self.headers_store.get_blue_score(selected_parent_pruning_sample).unwrap();
 
             if self.is_pruning_sample(selected_parent_blue_score, selected_parent_pruning_sample_blue_score, finality_depth) {
@@ -150,7 +158,7 @@ impl<
             if current == selected_parent_pruning_point {
                 break current;
             }
-            current = self.pruning_samples_store.pruning_sample_from_pov(current).unwrap();
+            current = read_sample(current);
             steps += 1;
         };
 

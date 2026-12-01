@@ -218,8 +218,11 @@ impl DbReachabilityStore {
         Self {
             db: db.clone(),
             access,
-            children_access: DbReachabilitySet::new(DbSetAccess::new(db.clone(), children_prefix), Cache::new(sets_cache_policy)),
-            fcs_access: DbReachabilitySet::new(DbSetAccess::new(db.clone(), fcs_prefix), Cache::new(sets_cache_policy)),
+            children_access: DbReachabilitySet::new(
+                DbSetAccess::new_hash_set(db.clone(), children_prefix),
+                Cache::new(sets_cache_policy),
+            ),
+            fcs_access: DbReachabilitySet::new(DbSetAccess::new_hash_set(db.clone(), fcs_prefix), Cache::new(sets_cache_policy)),
             reindex_root: CachedDbItem::new(db, reindex_root_prefix),
             prefix_tail,
         }
@@ -427,6 +430,7 @@ pub(crate) struct ReachabilityChanges {
 pub struct StagingReachabilityStore<'a> {
     store_read: RwLockUpgradableReadGuard<'a, DbReachabilityStore>,
     changes: ReachabilityChanges,
+    fresh: Option<Hash>,
 }
 
 impl<'a> StagingReachabilityStore<'a> {
@@ -434,8 +438,14 @@ impl<'a> StagingReachabilityStore<'a> {
         Self::with_changes(store_read, Default::default())
     }
     pub(crate) fn with_changes(store_read: RwLockUpgradableReadGuard<'a, DbReachabilityStore>, changes: ReachabilityChanges) -> Self {
-        Self { store_read, changes }
+        Self { store_read, changes, fresh: None }
     }
+    pub(crate) fn expect_fresh(&mut self, hash: Hash) {
+        self.fresh = Some(hash);
+        self.store_read.children_access.cache.insert(hash, BlockHashes::default());
+        self.store_read.fcs_access.cache.insert(hash, BlockHashes::default());
+    }
+
     pub(crate) fn into_changes(self) -> ReachabilityChanges {
         self.changes
     }
@@ -490,7 +500,7 @@ impl ReachabilityStore for StagingReachabilityStore<'_> {
         // Note: We never delete and re-insert an item (deletion is part of pruning; new items are inserted
         // for new blocks only), hence we can avoid verifying that the new block is not in `staging_deletions`
 
-        if self.store_read.has(hash)? {
+        if self.fresh != Some(hash) && self.store_read.has(hash)? {
             return Err(StoreError::HashAlreadyExists(hash));
         }
         if let Vacant(e) = self.changes.staging_writes.entry(hash) {

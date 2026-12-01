@@ -24,7 +24,7 @@ use crate::{
             past_pruning_points::DbPastPruningPointsStore,
             pruning::{DbPruningStore, PruningStoreReader},
             pruning_meta::PruningMetaStores,
-            pruning_samples::DbPruningSamplesStore,
+            pruning_samples::{DbPruningSamplesStore, PruningSampleWriter, StagedPruningSample},
             reachability::DbReachabilityStore,
             relations::{DbRelationsStore, RelationsStoreReader},
             selected_chain::{DbSelectedChainStore, SelectedChainStore},
@@ -80,7 +80,9 @@ use kaspa_database::prelude::{StoreResultExt, StoreResultUnitExt};
 use kaspa_hashes::{Hash, ZERO_HASH};
 use kaspa_muhash::MuHash;
 use kaspa_notify::{events::EventType, notifier::Notify};
-use kaspa_smt_store::processor::SmtReadBounds;
+use kaspa_smt_store::processor::{SmtBuild, SmtReadBounds};
+use kaspa_utils::mem_size::MemSizeEstimator;
+
 use once_cell::unsync::Lazy;
 
 use super::bounds::SeqCommitBounds;
@@ -102,6 +104,61 @@ use std::{
     ops::Deref,
     sync::{Arc, atomic::Ordering},
 };
+
+/// Successful consecutive chain transitions, held privately until their rows and statuses
+/// can be published together. Only this coordinator reads the unpublished transitions.
+pub(super) struct ChainCommit {
+    hash: Hash,
+    was_pending: bool,
+    diff: kaspa_database::prelude::PreparedValue<Arc<UtxoDiff>>,
+    multiset: MuHash,
+    acceptance: AcceptanceData,
+    pruning_sample: StagedPruningSample,
+    smt: Option<SmtBuild>,
+    blue_score: u64,
+}
+
+#[derive(Default)]
+pub(super) struct ChainCommits {
+    blocks: Vec<ChainCommit>,
+    bytes: usize,
+}
+
+impl ChainCommits {
+    fn tip(&self, hash: Hash) -> Option<&ChainCommit> {
+        self.blocks.last().filter(|b| b.hash == hash)
+    }
+
+    pub(super) fn smt(&self, hash: Hash) -> Option<&SmtBuild> {
+        self.tip(hash)?.smt.as_ref()
+    }
+
+    pub(super) fn lane_version(&self, key: &Hash, bounds: SmtReadBounds) -> Option<Hash> {
+        self.blocks
+            .iter()
+            .rev()
+            .take_while(|b| b.blue_score >= bounds.min_blue_score)
+            .filter(|b| b.blue_score <= bounds.target_blue_score)
+            .find_map(|b| b.smt.as_ref()?.lane_version(key))
+    }
+
+    pub(super) fn branch_version(
+        &self,
+        key: &kaspa_smt::store::BranchKey,
+        bounds: SmtReadBounds,
+    ) -> Option<Option<kaspa_smt::store::Node>> {
+        self.blocks
+            .iter()
+            .rev()
+            .take_while(|b| b.blue_score >= bounds.min_blue_score)
+            .filter(|b| b.blue_score <= bounds.target_blue_score)
+            .find_map(|b| b.smt.as_ref()?.branch_version(key))
+    }
+
+    pub(super) fn pruning_sample(&self, hash: Hash) -> Option<Hash> {
+        self.blocks.iter().rev().find(|b| b.hash == hash).map(|b| b.pruning_sample.value)
+    }
+}
 
 pub struct VirtualStateProcessor {
     // Channels
@@ -270,6 +327,11 @@ impl VirtualStateProcessor {
             for msg in messages {
                 match msg {
                     VirtualStateProcessingMessage::Exit => break 'outer,
+                    VirtualStateProcessingMessage::CommittedBatch(committed) => {
+                        for (hash, result) in committed {
+                            let _ = result.send(Ok(statuses_read.get(hash).unwrap()));
+                        }
+                    }
                     VirtualStateProcessingMessage::Process(task, virtual_state_result_transmitter) => {
                         // We don't care if receivers were dropped
                         let _ = virtual_state_result_transmitter.send(Ok(statuses_read.get(task.block().hash()).unwrap()));
@@ -423,6 +485,7 @@ impl VirtualStateProcessor {
         let mut chain_block_counter = 0u64;
         let mut chain_disqualified_counter = 0u64;
         let mut lane_update_counter = 0u64;
+        let mut commits = ChainCommits::default();
         let chain = self.reachability_service.forward_chain_iterator(split_point, to, true).tuple_windows().chunks(32);
         let mut groups = (&chain).into_iter().map(|chunk| chunk.collect::<smallvec::SmallVec<[(Hash, Hash); 32]>>());
         let mut pending = groups.next().map(|blocks| {
@@ -431,8 +494,12 @@ impl VirtualStateProcessor {
         });
         let mut blocks = smallvec::SmallVec::<[(Hash, Hash); 32]>::new().into_iter();
         let mut prepared = PreparedGroup::default();
+        let mut samples = self.pruning_samples_store.stage_insertions();
+        let mut chain_absences = kaspa_smt_store::processor::ChainBranchAbsences::default();
         loop {
             let Some((selected_parent, current)) = blocks.next() else {
+                self.flush_chain(&mut commits, &samples);
+                drop(samples);
                 let Some((group, mut work)) = pending.take() else {
                     break;
                 };
@@ -445,10 +512,12 @@ impl VirtualStateProcessor {
                     };
                     (next, lookahead)
                 });
+                samples = self.pruning_samples_store.stage_insertions();
                 blocks = group.into_iter();
                 continue;
             };
             if selected_parent != diff_point {
+                self.flush_chain(&mut commits, &samples);
                 // This indicates that the selected parent is disqualified, propagate up and continue
                 let statuses_guard = self.statuses_store.upgradable_read();
                 if statuses_guard.get(current).unwrap() != StatusDisqualifiedFromChain {
@@ -463,6 +532,9 @@ impl VirtualStateProcessor {
             // A pending block has no diff, so it needs no versioned DB lookup.
             let mergeset_diff =
                 if status == StatusUTXOPendingVerification { None } else { self.utxo_diffs_store.get(current).optional().unwrap() };
+            if status != StatusUTXOPendingVerification {
+                self.flush_chain(&mut commits, &samples);
+            }
             match mergeset_diff {
                 Some(mergeset_diff) => {
                     diff.with_diff_in_place(mergeset_diff.deref()).unwrap();
@@ -478,7 +550,19 @@ impl VirtualStateProcessor {
                     let mergeset_data = self.ghostdag_store.get_data(current).unwrap();
                     let pov_daa_score = header.daa_score;
 
-                    let selected_parent_multiset_hash = self.utxo_multisets_store.get(selected_parent).unwrap();
+                    // Expiration and shortcut queries use a historical score index. Flush before
+                    // their read range can reach a staged row; the index reader then sees it on disk.
+                    if commits
+                        .blocks
+                        .first()
+                        .is_some_and(|first| header.blue_score.saturating_sub(self.finality_depth) >= first.blue_score)
+                    {
+                        self.flush_chain(&mut commits, &samples);
+                    }
+                    let selected_parent_multiset_hash = commits
+                        .tip(selected_parent)
+                        .map(|c| c.multiset.clone())
+                        .unwrap_or_else(|| self.utxo_multisets_store.get(selected_parent).unwrap());
                     let selected_parent_utxo_view = (&stores.utxo_set).compose(&*diff);
 
                     let mut ctx = UtxoProcessingContext::new(mergeset_data.into(), selected_parent_multiset_hash);
@@ -490,11 +574,18 @@ impl VirtualStateProcessor {
                     {
                         self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, pov_daa_score, &prepared.blocks);
                     }
-                    let res =
-                        self.verify_expected_utxo_state(&mut ctx, &selected_parent_utxo_view, &header, prepared.blocks.get(&current));
+                    let res = self.verify_expected_utxo_state(
+                        &mut ctx,
+                        &selected_parent_utxo_view,
+                        &header,
+                        prepared.blocks.get(&current),
+                        &mut chain_absences,
+                        &commits,
+                    );
 
                     match res {
                         Err(rule_error) => {
+                            self.flush_chain(&mut commits, &samples);
                             info!("Block {} is disqualified from virtual chain: {}", current, rule_error);
                             self.statuses_store.write().set(current, StatusDisqualifiedFromChain).unwrap();
                             chain_disqualified_counter += 1;
@@ -511,16 +602,32 @@ impl VirtualStateProcessor {
                                 lane_update_counter += build.lane_update_count() as u64;
                             }
                             // Commit UTXO + SMT data for current chain block
-                            self.commit_utxo_state(
-                                current,
-                                status == StatusUTXOPendingVerification,
-                                ctx.mergeset_diff,
-                                ctx.multiset_hash,
-                                ctx.mergeset_acceptance_data,
-                                ctx.pruning_sample_from_pov.expect("verified"),
-                                smt_build,
-                                header.blue_score,
-                            );
+                            commits.bytes += ctx.mergeset_diff.value().estimate_mem_bytes()
+                                + ctx
+                                    .mergeset_acceptance_data
+                                    .iter()
+                                    .map(|b| {
+                                        b.accepted_transactions.len()
+                                            * size_of::<kaspa_consensus_core::acceptance_data::AcceptedTxEntry>()
+                                    })
+                                    .sum::<usize>()
+                                + smt_build.as_ref().map_or(0, |b| b.diff_branch_count() * 128 + b.lane_update_count() * 80);
+                            // Proof import may have installed a pruning sample before this body's
+                            // qualification. Descendants must observe the existing idempotent row.
+                            let sample = samples.stage(current, ctx.pruning_sample_from_pov.expect("verified")).unwrap();
+                            commits.blocks.push(ChainCommit {
+                                hash: current,
+                                was_pending: status == StatusUTXOPendingVerification,
+                                diff: ctx.mergeset_diff,
+                                multiset: ctx.multiset_hash,
+                                acceptance: ctx.mergeset_acceptance_data,
+                                pruning_sample: sample,
+                                smt: smt_build,
+                                blue_score: header.blue_score,
+                            });
+                            if commits.blocks.len() >= 32 || commits.bytes >= 4 * 1024 * 1024 {
+                                self.flush_chain(&mut commits, &samples);
+                            }
                             // Count the number of UTXO-processed chain blocks
                             chain_block_counter += 1;
                         }
@@ -538,44 +645,55 @@ impl VirtualStateProcessor {
         diff_point
     }
 
-    fn commit_utxo_state(
-        &self,
-        current: Hash,
-        was_pending: bool,
-        mergeset_diff: kaspa_database::prelude::PreparedValue<Arc<UtxoDiff>>,
-        multiset: MuHash,
-        acceptance_data: AcceptanceData,
-        pruning_sample_from_pov: Hash,
-        smt_build: Option<kaspa_smt_store::processor::SmtBuild>,
-        blue_score: u64,
-    ) {
-        let mut batch = WriteBatch::default();
+    fn write_chain_block(&self, batch: &mut WriteBatch, state: ChainCommit, samples: &PruningSampleWriter) {
+        let ChainCommit {
+            hash: current,
+            was_pending,
+            diff: mergeset_diff,
+            multiset,
+            acceptance: acceptance_data,
+            pruning_sample: pruning_sample_from_pov,
+            smt: smt_build,
+            blue_score,
+        } = state;
         if was_pending {
             // These three rows and UTXOValid are published together by the virtual processor.
             // A pending block has none of the rows, including rows in an older DB layout.
-            self.utxo_diffs_store.set_prepared_batch(&mut batch, current, mergeset_diff).unwrap();
-            self.utxo_multisets_store.set_batch(&mut batch, current, multiset).unwrap();
-            self.acceptance_data_store.set_batch(&mut batch, current, Arc::new(acceptance_data)).unwrap();
+            self.utxo_diffs_store.set_prepared_batch(batch, current, mergeset_diff).unwrap();
+            self.utxo_multisets_store.set_batch(batch, current, multiset).unwrap();
+            self.acceptance_data_store.set_batch(batch, current, Arc::new(acceptance_data)).unwrap();
         } else {
-            self.utxo_diffs_store.insert_batch(&mut batch, current, mergeset_diff.into_value()).unwrap();
-            self.utxo_multisets_store.insert_batch(&mut batch, current, multiset).unwrap();
-            self.acceptance_data_store.insert_batch(&mut batch, current, Arc::new(acceptance_data)).unwrap();
+            self.utxo_diffs_store.insert_batch(batch, current, mergeset_diff.into_value()).unwrap();
+            self.utxo_multisets_store.insert_batch(batch, current, multiset).unwrap();
+            self.acceptance_data_store.insert_batch(batch, current, Arc::new(acceptance_data)).unwrap();
         }
-        // Note we call idempotent since this field can be populated during IBD with headers proof
-        self.pruning_samples_store.insert_batch(&mut batch, current, pruning_sample_from_pov).idempotent().unwrap();
+        samples.write_batch(batch, current, pruning_sample_from_pov).unwrap();
         // Flush SMT branch/lane/score-index changes (KIP-21) alongside UTXO data
         if let Some(build) = smt_build {
             let pd = build.payload_and_ctx_digest;
             let alc = build.active_lanes_count;
             let shortcut_block = build.inactivity_shortcut_block;
-            build.flush(&self.smt_stores, &mut batch, blue_score, current).unwrap();
+            build.flush(&self.smt_stores, batch, blue_score, current).unwrap();
             use crate::model::stores::smt_metadata::SmtBlockMetadata;
-            self.smt_metadata_store.insert_batch(&mut batch, current, SmtBlockMetadata::new(pd, shortcut_block, alc)).unwrap();
+            self.smt_metadata_store.insert_batch(batch, current, SmtBlockMetadata::new(pd, shortcut_block, alc)).unwrap();
         }
-        let write_guard = self.statuses_store.set_batch(&mut batch, current, StatusUTXOValid).unwrap();
+    }
+
+    fn flush_chain(&self, commits: &mut ChainCommits, samples: &PruningSampleWriter) {
+        if commits.blocks.is_empty() {
+            return;
+        }
+        let mut batch = WriteBatch::default();
+        let hashes: smallvec::SmallVec<[_; 32]> = commits.blocks.iter().map(|b| b.hash).collect();
+        for state in commits.blocks.drain(..) {
+            self.write_chain_block(&mut batch, state, samples);
+        }
+        let mut statuses = self.statuses_store.write();
+        for hash in hashes {
+            statuses.set_batch(&mut batch, hash, StatusUTXOValid).unwrap();
+        }
         self.db.write(batch).unwrap();
-        // Calling the drops explicitly after the batch is written in order to avoid possible errors.
-        drop(write_guard);
+        commits.bytes = 0;
     }
 
     fn calculate_and_commit_virtual_state(
@@ -662,6 +780,7 @@ impl VirtualStateProcessor {
             parent_header.blue_score,
             selected_parent,
             parent_seq_commit,
+            &ChainCommits::default(),
         );
         let (parent_lanes_root, parent_active_lanes) = self.get_parent_lanes_root_and_count(selected_parent, parent_header.blue_score);
         let parent_state = crate::pipeline::virtual_processor::utxo_validation::ParentBlockSeqState {
@@ -680,6 +799,8 @@ impl VirtualStateProcessor {
             selected_parent,
             inactivity_shortcut_block,
             inactivity_shortcut,
+            &ChainCommits::default(),
+            None,
         );
         commit
     }
@@ -817,6 +938,10 @@ impl VirtualStateProcessor {
     /// the returned block is genesis; [`Self::inactivity_shortcut`] reads the
     /// returned header's accepted-ID merkle root.
     pub(super) fn compute_inactivity_shortcut_block(&self, ghostdag_data: &GhostdagData) -> Hash {
+        self.compute_shortcut_with_parent(ghostdag_data, None)
+    }
+
+    pub(super) fn compute_shortcut_with_parent(&self, ghostdag_data: &GhostdagData, parent_shortcut: Option<Hash>) -> Hash {
         let selected_parent = ghostdag_data.selected_parent;
 
         if ghostdag_data.blue_score < self.finality_depth + 1 {
@@ -855,13 +980,14 @@ impl VirtualStateProcessor {
         //   - local descendant: committed by `commit_virtual_state` via `SmtBlockMetadata::new(...)`.
         // The fallback to `selected_parent` also covers bootstrap and test setups where the
         // metadata row has not been populated yet.
-        let search_from = self
-            .smt_metadata_store
-            .get(selected_parent)
-            .optional()
-            .unwrap()
-            .map(|md| md.inactivity_shortcut_block())
-            .unwrap_or(selected_parent);
+        let search_from = parent_shortcut.unwrap_or_else(|| {
+            self.smt_metadata_store
+                .get(selected_parent)
+                .optional()
+                .unwrap()
+                .map(|md| md.inactivity_shortcut_block())
+                .unwrap_or(selected_parent)
+        });
 
         let mut current = search_from;
         for chain_block in self.reachability_service.forward_chain_iterator(current, selected_parent, true).skip(1) {
@@ -933,6 +1059,7 @@ impl VirtualStateProcessor {
         &self,
         proc: &mut kaspa_smt_store::processor::SmtProcessor,
         bounds: SeqCommitBounds,
+        commits: &ChainCommits,
         selected_parent: Hash,
     ) -> u64 {
         let read_bounds = bounds.selected_parent_read_bounds();
@@ -951,7 +1078,8 @@ impl VirtualStateProcessor {
             for lk in entry.data().iter().filter(|lk| seen.insert(**lk)) {
                 // Check if this lane has a newer canonical version within [curr_min, parent].
                 // target=parent filters anticone entries at (parent, current] at the seek level.
-                let is_expired = self.smt_stores.get_lane(*lk, read_bounds, |bh| self.is_smt_canonical(bh, selected_parent)).is_none();
+                let is_expired = commits.lane_version(lk, read_bounds).is_none()
+                    && self.smt_stores.get_lane(*lk, read_bounds, |bh| self.is_smt_canonical(bh, selected_parent)).is_none();
 
                 if is_expired {
                     proc.expire_lane(*lk);
@@ -1540,16 +1668,19 @@ impl VirtualStateProcessor {
     /// Note that pruning point-related stores are initialized by `init`
     pub fn process_genesis(self: &Arc<Self>) {
         // Write the UTXO state of genesis
-        self.commit_utxo_state(
-            self.genesis.hash,
-            false,
-            kaspa_database::prelude::PreparedValue::new(Arc::default()),
-            MuHash::new(),
-            AcceptanceData::default(),
-            ZERO_HASH,
-            None,
-            0,
-        );
+        let samples = self.pruning_samples_store.stage_insertions();
+        let genesis = ChainCommit {
+            hash: self.genesis.hash,
+            was_pending: false,
+            diff: kaspa_database::prelude::PreparedValue::new(Arc::default()),
+            multiset: MuHash::new(),
+            acceptance: AcceptanceData::default(),
+            pruning_sample: samples.stage(self.genesis.hash, ZERO_HASH).unwrap(),
+            smt: None,
+            blue_score: 0,
+        };
+        self.flush_chain(&mut ChainCommits { blocks: vec![genesis], bytes: 0 }, &samples);
+        drop(samples);
 
         // Init the virtual selected chain store
         let mut batch = WriteBatch::default();

@@ -47,6 +47,7 @@ kaspa-consensus = { workspace = true, features = ["test-smt-pruning-diagnostics"
 kaspa-smt-store = { workspace = true, features = ["test-smt-pruning-diagnostics"] }
 
 [features]
+cuda-schnorr = ["kaspa-consensus/cuda-schnorr"]
 heap = ["dhat", "kaspa-alloc/heap"]
 semaphore-trace = ["kaspa-utils/semaphore-trace"]
 

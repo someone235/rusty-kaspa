@@ -49,7 +49,7 @@ use std::ops::Range;
 use std::sync::{Arc, atomic::Ordering};
 
 use super::super::{MAX_INLINE_BLOCKS, ProcessingCounters};
-use super::HeaderPow;
+use super::{HeaderPow, initial_rows::InitialRows};
 
 #[derive(Clone)]
 pub struct HeaderProcessingContext {
@@ -58,6 +58,8 @@ pub struct HeaderProcessingContext {
     pub pruning_point: Hash,
     pub block_level: BlockLevel,
     pub known_direct_parents: BlockHashes,
+
+    absent_at: Option<u64>,
 
     // Staging data
     pub ghostdag_data: Option<Arc<GhostdagData>>,
@@ -82,6 +84,7 @@ impl HeaderProcessingContext {
             block_level,
             pruning_point,
             known_direct_parents,
+            absent_at: None,
             ghostdag_data: None,
             block_window_for_difficulty: None,
             mergeset_non_daa: None,
@@ -104,10 +107,15 @@ impl HeaderProcessingContext {
 #[derive(Default)]
 struct HeaderBatchContext {
     sibling: Option<HeaderProcessingContext>,
+    absent: Option<(Hash, u64)>,
     ancestry: BlockHashMap<(u128, u128)>,
 }
 
 impl HeaderBatchContext {
+    fn absence_sequence(&self, hash: Hash) -> Option<u64> {
+        self.absent.filter(|&(candidate, _)| candidate == hash).map(|(_, sequence)| sequence)
+    }
+
     fn insert(&mut self, hash: Hash, parents: &[Hash]) {
         if self.ancestry.len() == u128::BITS as usize {
             self.ancestry.clear();
@@ -122,54 +130,78 @@ impl HeaderBatchContext {
     }
 }
 
-/// Keep neighboring keys together in the RocksDB memtable. The iterator gives borrowed
-/// keys and values from the batch data; record their ranges so sorting need not copy rows.
+/// Put neighboring keys next to one another before RocksDB inserts them into its memtable.
+/// Reorder complete encoded records, preserving their bytes and the order of all equal keys.
 fn order_header_writes(batch: WriteBatch) -> WriteBatch {
+    // The last two bytes of the sort key carry the original position.
+    if batch.len() > usize::from(u16::MAX) + 1 {
+        return batch;
+    }
     struct Entries<'a> {
         bytes: &'a [u8],
-        rows: Vec<(Range<usize>, Option<Range<usize>>)>,
+        end: usize,
+        spans: Vec<Range<usize>>,
+        order: Vec<u64>,
+        supported: bool,
     }
     impl Entries<'_> {
-        fn range(&self, slice: &[u8]) -> Option<Range<usize>> {
-            if slice.is_empty() {
-                return Some(0..0);
+        fn record(&mut self, tag: u8, key: &[u8], tail: &[u8]) {
+            // Plain default-CF deletion (0) and put (1) records end with the last
+            // slice returned by RocksDB's own iterator. Decline any other encoding.
+            let start = self.end;
+            let base = self.bytes.as_ptr().addr();
+            let Some(key_start) = key.as_ptr().addr().checked_sub(base) else {
+                self.supported = false;
+                return;
+            };
+            let Some(end) = tail.as_ptr().addr().checked_sub(base).and_then(|s| s.checked_add(tail.len())) else {
+                self.supported = false;
+                return;
+            };
+            if self.bytes.get(start) != Some(&tag) || key_start <= start || key_start > end || end > self.bytes.len() {
+                self.supported = false;
+                return;
             }
-            let start = slice.as_ptr().addr().checked_sub(self.bytes.as_ptr().addr())?;
-            let end = start.checked_add(slice.len())?;
-            (end <= self.bytes.len()).then_some(start..end)
+            // Only the prefix has to be in order for insertion locality. An exact
+            // key (and any shorter prefix that compares equal here) keeps input order.
+            let mut sort_key = [0; 8];
+            let n = key.len().min(6);
+            sort_key[..n].copy_from_slice(&key[..n]);
+            sort_key[6..].copy_from_slice(&(self.spans.len() as u16).to_be_bytes());
+            self.order.push(u64::from_be_bytes(sort_key));
+            self.spans.push(start..end);
+            self.end = end;
         }
     }
     impl WriteBatchIterator for Entries<'_> {
         fn put(&mut self, key: &[u8], value: &[u8]) {
-            if let (Some(key), Some(value)) = (self.range(key), self.range(value)) {
-                self.rows.push((key, Some(value)));
-            }
+            self.record(1, key, value);
         }
         fn delete(&mut self, key: &[u8]) {
-            if let Some(key) = self.range(key) {
-                self.rows.push((key, None));
-            }
+            self.record(0, key, key);
         }
     }
 
     let bytes = batch.data();
-    let mut entries = Entries { bytes, rows: Vec::with_capacity(batch.len()) };
+    let preamble = WriteBatch::default().data().len();
+    let mut entries = Entries {
+        bytes,
+        end: preamble,
+        spans: Vec::with_capacity(batch.len()),
+        order: Vec::with_capacity(batch.len()),
+        supported: true,
+    };
     batch.iterate(&mut entries);
-    if entries.rows.len() != batch.len() {
-        // Preserve the original if a future store adds other operation types.
+    if !entries.supported || entries.end != bytes.len() || entries.spans.len() != batch.len() {
         return batch;
     }
-    // Stable ordering preserves the meaning of successive operations on the same key.
-    entries.rows.sort_by(|(a, _), (b, _)| bytes[a.clone()].cmp(&bytes[b.clone()]));
-    let mut ordered = WriteBatch::with_capacity_bytes(bytes.len());
-    for (key, value) in entries.rows {
-        if let Some(value) = value {
-            ordered.put(&bytes[key], &bytes[value]);
-        } else {
-            ordered.delete(&bytes[key]);
-        }
+    entries.order.sort_unstable();
+    let mut ordered = Vec::with_capacity(bytes.len());
+    ordered.extend_from_slice(&bytes[..preamble]);
+    for id in entries.order {
+        ordered.extend_from_slice(&bytes[entries.spans[usize::from(id as u16)].clone()]);
     }
-    ordered
+    WriteBatch::from_data(&ordered)
 }
 
 pub struct HeaderProcessor {
@@ -281,16 +313,18 @@ impl HeaderProcessor {
     }
 
     pub fn worker(self: &Arc<HeaderProcessor>) {
+        let mut initial_rows = None;
         'receive: while let Ok(msg) = self.receiver.recv() {
             if matches!(&msg, BlockProcessingMessage::Process(t, ..) if t.is_ordinary() && t.block().is_header_only())
                 && self.receiver.len() >= 16
             {
-                let batch: Vec<_> = std::iter::once(msg).chain(self.receiver.try_iter().take(511)).collect();
+                let batch: Vec<_> = std::iter::once(msg).chain(self.receiver.try_iter().take(2047)).collect();
                 // The usual IBD stream arrives in topological order. Keep its context and commit
                 // work on one thread while the pool prepares independent PoW checks.
                 if Self::is_ordered_header_batch(&batch) {
                     self.task_manager.wait_for_idle();
-                    self.process_header_batch(batch);
+                    let initial = initial_rows.get_or_insert_with(|| InitialRows::read(&self.db));
+                    self.process_header_batch(batch, initial.as_mut());
                 } else {
                     for msg in batch {
                         let BlockProcessingMessage::Process(task, block_result, virtual_result) = msg else { break 'receive };
@@ -322,7 +356,12 @@ impl HeaderProcessor {
         })
     }
 
-    fn process_header_batch(self: &Arc<Self>, batch: Vec<BlockProcessingMessage>) {
+    fn process_header_batch(self: &Arc<Self>, batch: Vec<BlockProcessingMessage>, mut initial: Option<&mut InitialRows>) {
+        // Initialize the optional device while validating the preceding header stream.
+        #[cfg(feature = "cuda-schnorr")]
+        kaspa_txscript::start_schnorr_accelerator();
+
+        let can_skip_prefetch = initial.as_deref().is_some_and(|rows| rows.current(&self.db));
         let groups = batch.into_iter().chunks(8);
         let mut prepared = Vec::new();
         for group in &groups {
@@ -336,7 +375,7 @@ impl HeaderProcessor {
                     .map(|msg| {
                         let BlockProcessingMessage::Process(task, block_result, virtual_result) = msg else { unreachable!() };
                         let pow = processor.prepare_header_pow(&task.block().header);
-                        if pow.as_ref().is_some_and(|pow| pow.meets_target || processor.skip_proof_of_work) {
+                        if !can_skip_prefetch && pow.as_ref().is_some_and(|pow| pow.meets_target || processor.skip_proof_of_work) {
                             to_prefetch.push(task.block().hash());
                         }
                         (task, block_result, virtual_result, pow)
@@ -361,7 +400,7 @@ impl HeaderProcessor {
                 Err(crossbeam_channel::TryRecvError::Empty) => {
                     // A queued pool task may itself be waiting for a pruning writer. Release
                     // the read lock before waiting for PoW, and discard state tied to that lock.
-                    self.flush_headers(&mut pending, &mut responses);
+                    self.flush_headers(&mut pending, &mut responses, initial.as_deref_mut());
                     drop(prune_guard.take());
                     batch_context = HeaderBatchContext::default();
                     group.recv().unwrap()
@@ -386,21 +425,35 @@ impl HeaderProcessor {
                 );
             }
             for (task, block_result, virtual_result, pow) in messages {
+                let hash = task.block().hash();
+                batch_context.absent =
+                    initial.as_deref().and_then(|rows| rows.absence_sequence(&self.db, hash)).map(|seq| (hash, seq));
                 let res = self.process_locked_header(&task, pow, Some((&mut batch_context, &mut pending)));
                 responses.push((block_result, virtual_result, res));
             }
+            // Overlap the next window of PoW jobs with the current durable write,
+            // while bounding the size of every protected staging view and response set.
+            if responses.len() >= 512 {
+                self.flush_headers(&mut pending, &mut responses, initial.as_deref_mut());
+                drop(prune_guard.take());
+                batch_context = HeaderBatchContext::default();
+            }
         }
-        self.flush_headers(&mut pending, &mut responses);
+        self.flush_headers(&mut pending, &mut responses, initial.as_deref_mut());
     }
 
     fn flush_headers(
         &self,
         contexts: &mut Vec<HeaderProcessingContext>,
         responses: &mut Vec<(BlockResultSender, BlockResultSender, BlockProcessResult<BlockStatus>)>,
+        initial: Option<&mut InitialRows>,
     ) {
         let staged = header_staging::finish();
         if !contexts.is_empty() || staged.as_ref().is_some_and(|w| !w.invalid.is_empty()) {
-            self.commit_headers(contexts, staged);
+            let written = self.commit_headers(contexts, staged);
+            if let Some(rows) = initial {
+                rows.advance(&self.db, written);
+            }
             let parents = contexts.iter().map(|ctx| ctx.header.direct_parents().len() as u64).sum();
             self.counters.dep_counts.fetch_add(parents, Ordering::Relaxed);
             self.counters.header_counts.fetch_add(contexts.len() as u64, Ordering::Relaxed);
@@ -525,6 +578,7 @@ impl HeaderProcessor {
         // Validate the header depending on task type
         match task {
             BlockTask::Ordinary { .. } => {
+                let absent_at = batch.as_ref().and_then(|(b, _)| b.absence_sequence(header.hash));
                 let reused = batch.as_ref().and_then(|(b, _)| b.sibling.as_ref()).filter(|ctx| {
                     let previous = &ctx.header;
                     previous.parents_by_level == header.parents_by_level
@@ -534,7 +588,8 @@ impl HeaderProcessor {
                         && previous.bits == header.bits
                         && previous.timestamp <= header.timestamp
                         && ctx.pruning_point == self.pruning_point_store.read().pruning_point().unwrap()
-                        && !self.ghostdag_store.has(header.hash).unwrap()
+                        && (absent_at.is_some_and(|seq| seq == self.db.latest_sequence_number())
+                            || !self.ghostdag_store.has(header.hash).unwrap())
                 });
                 let ctx = if let Some(ctx) = reused {
                     // Every contextual field is derived from these same parents. A later
@@ -542,7 +597,7 @@ impl HeaderProcessor {
                     // body validation can invalidate a parent.
                     self.check_parents_exist(header)?;
                     self.counters.mergeset_counts.fetch_add(ctx.ghostdag_data().mergeset_size() as u64, Ordering::Relaxed);
-                    HeaderProcessingContext { hash: header.hash, header: header.clone(), block_level, ..ctx.clone() }
+                    HeaderProcessingContext { hash: header.hash, header: header.clone(), block_level, absent_at, ..ctx.clone() }
                 } else {
                     let ctx = self.validate_header(header, block_level, batch.as_ref().map(|(b, _)| &**b))?;
                     if let Some((batch, _)) = batch.as_mut() {
@@ -593,6 +648,7 @@ impl HeaderProcessor {
             self.check_parents_incest(header)?;
         }
         let mut ctx = self.build_processing_context(header, block_level);
+        ctx.absent_at = batch.and_then(|b| b.absence_sequence(header.hash));
         self.ghostdag(&mut ctx, batch);
         self.pre_pow_validation(&mut ctx, header)?;
 
@@ -641,7 +697,12 @@ impl HeaderProcessor {
 
     /// Runs the GHOSTDAG algorithm and writes the data into the context (if hasn't run already)
     fn ghostdag(&self, ctx: &mut HeaderProcessingContext, batch: Option<&HeaderBatchContext>) {
-        let ghostdag_data = self.ghostdag_store.get_data(ctx.hash).optional().unwrap().unwrap_or_else(|| {
+        let stored = if ctx.absent_at.is_some_and(|seq| seq == self.db.latest_sequence_number()) {
+            None
+        } else {
+            self.ghostdag_store.get_data(ctx.hash).optional().unwrap()
+        };
+        let ghostdag_data = stored.unwrap_or_else(|| {
             if let Some(batch) = batch {
                 Arc::new(self.ghostdag_manager.ghostdag_with_ancestry(&ctx.known_direct_parents, &|a, b| {
                     batch.is_ancestor(a, b).unwrap_or_else(|| self.reachability_service.is_dag_ancestor_of(a, b))
@@ -657,6 +718,11 @@ impl HeaderProcessor {
     fn stage_header(&self, ctx: &HeaderProcessingContext) {
         header_staging::update_reachability(|changes, previous_tip| {
             let mut store = StagingReachabilityStore::with_changes(self.reachability_store.upgradable_read(), changes);
+            // A direct store writer can change the database between validation
+            // and acquisition of this guard. Recheck before populating either set.
+            if ctx.absent_at.is_some_and(|seq| seq == self.db.latest_sequence_number()) {
+                store.expect_fresh(ctx.hash);
+            }
             let mut tip = previous_tip.unwrap_or_else(|| self.headers_selected_tip_store.read().get().unwrap());
             Self::stage_reachability(ctx, &mut store, &mut tip);
             (store.into_changes(), Some(tip))
@@ -690,7 +756,7 @@ impl HeaderProcessor {
         }
     }
 
-    fn commit_headers(&self, contexts: &mut [HeaderProcessingContext], staged: Option<HeaderWrites>) {
+    fn commit_headers(&self, contexts: &mut [HeaderProcessingContext], staged: Option<HeaderWrites>) -> usize {
         let ordered = staged.is_some();
         let mut batch = WriteBatch::with_capacity_bytes(1024 * contexts.len());
 
@@ -699,7 +765,11 @@ impl HeaderProcessor {
             // insert_batch checks both the current and legacy header tables. An ordinary
             // block with no status and no stored header has no derived rows: ordinary
             // writes are atomic and proof import always stores the header before its rows.
-            self.headers_store.insert_batch(&mut batch, ctx.hash, ctx.header.clone(), ctx.block_level).unwrap();
+            if ctx.absent_at.is_some_and(|seq| seq == self.db.latest_sequence_number()) {
+                self.headers_store.write_batch(&mut batch, ctx.hash, ctx.header.clone(), ctx.block_level).unwrap();
+            } else {
+                self.headers_store.insert_batch(&mut batch, ctx.hash, ctx.header.clone(), ctx.block_level).unwrap();
+            }
             let gd = ctx.ghostdag_data.as_ref().unwrap();
             let non_daa = Arc::new(ctx.mergeset_non_daa.take().unwrap());
             let depth = ctx.merge_depth_root.unwrap();
@@ -756,8 +826,11 @@ impl HeaderProcessor {
             statuses_write.set_batch(&mut batch, hash, StatusInvalid).unwrap();
         }
         let reachability_write = staging.commit(&mut batch).unwrap();
+        let written = batch.len();
         if ordered {
-            self.db.write(order_header_writes(batch)).unwrap();
+            let mut options = rocksdb::WriteOptions::default();
+            options.set_memtable_insert_hint_per_batch(true);
+            self.db.write_opt(order_header_writes(batch), &options).unwrap();
         } else {
             self.db.write(batch).unwrap();
         }
@@ -767,6 +840,7 @@ impl HeaderProcessor {
         drop(reachability_relations_write);
         drop(relations_write);
         drop(hst_write);
+        written
     }
 
     fn commit_trusted_header(&self, ctx: HeaderProcessingContext, _header: &Header) {
@@ -859,6 +933,36 @@ mod tests {
         assert_eq!(batch.is_ancestor(c, c), Some(true));
         assert_eq!(batch.is_ancestor(outside, d), None);
         assert_eq!(batch.is_ancestor(d, outside), None);
+    }
+
+    #[test]
+    fn sorted_headers_preserve_encoded_writes_and_same_key_order() {
+        use kaspa_database::prelude::ConnBuilder;
+        use rocksdb::WriteBatch;
+
+        let (_life, db) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let mut batch = WriteBatch::default();
+        batch.put(b"zzzzzz2", b"drop");
+        batch.put(b"zzzzzz1", b"long-value".repeat(400));
+        batch.put(b"zzz", b"");
+        batch.delete(b"zzzzzz1");
+        batch.put(b"zzzzzz1", b"last");
+        batch.put(b"", b"last");
+        batch.delete(b"zzzzzz2");
+        let original = batch.data().to_owned();
+        let ordered = super::order_header_writes(batch);
+        assert_ne!(ordered.data(), original);
+        db.write(ordered).unwrap();
+        assert_eq!(db.get(b"zzzzzz2").unwrap(), None);
+        assert_eq!(db.get(b"zzzzzz1").unwrap().as_deref(), Some(&b"last"[..]));
+        assert_eq!(db.get(b"zzz").unwrap().as_deref(), Some(&b""[..]));
+        assert_eq!(db.get(b"").unwrap().as_deref(), Some(&b"last"[..]));
+
+        let mut other = WriteBatch::default();
+        other.put_log_data(b"log");
+        other.put(b"a", b"1");
+        let bytes = other.data().to_owned();
+        assert_eq!(super::order_header_writes(other).data(), bytes);
     }
 
     #[test]

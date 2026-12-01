@@ -105,6 +105,19 @@ impl U3072 {
             *self = *other;
             return;
         }
+        if *other == Self::one() {
+            self.reduce_overflow();
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", feature = "std", not(miri)))]
+        if std::is_x86_feature_detected!("adx") && std::is_x86_feature_detected!("bmi2") {
+            // SAFETY: both instruction sets were detected on the running processor.
+            return unsafe { self.mul_adx(other) };
+        }
+        self.mul_portable(other);
+    }
+
+    fn mul_portable(&mut self, other: &Self) {
         let (mut carry_low, mut carry_high, mut carry_highest) = (0, 0, 0);
         let mut tmp = Self::one();
 
@@ -156,6 +169,65 @@ impl U3072 {
             self.full_reduce();
         }
         if carry_low != 0 {
+            self.full_reduce();
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "std", not(miri)))]
+    #[target_feature(enable = "bmi2,adx")]
+    unsafe fn mul_adx(&mut self, other: &Self) {
+        const { assert!(LIMBS == 48) };
+        let mut product = [0u64; 2 * LIMBS];
+        for (i, &factor) in other.limbs.iter().enumerate() {
+            // Accumulate a 48-limb row. ADCX propagates the carry from the
+            // preceding high half, ADOX the carry from the existing row.
+            // SAFETY: a has 48 readable limbs. Starting at i <= 47, dst has
+            // 49 writable limbs including the final carry. The arrays do not overlap.
+            unsafe {
+                core::arch::asm!(
+                    "xor {even:e}, {even:e}",
+                    "mov {zero:e}, {even:e}",
+                    ".set disp, 0",
+                    ".rept 24",
+                    "mulx {odd}, {lo}, qword ptr [{a} + disp]",
+                    "adcx {lo}, {even}",
+                    "adox {lo}, qword ptr [{dst} + disp]",
+                    "mov qword ptr [{dst} + disp], {lo}",
+                    "mulx {even}, {lo}, qword ptr [{a} + disp + 8]",
+                    "adcx {lo}, {odd}",
+                    "adox {lo}, qword ptr [{dst} + disp + 8]",
+                    "mov qword ptr [{dst} + disp + 8], {lo}",
+                    ".set disp, disp + 16",
+                    ".endr",
+                    "adcx {even}, {zero}",
+                    "adox {even}, {zero}",
+                    "mov qword ptr [{dst} + 384], {even}",
+                    a = in(reg) self.limbs.as_ptr(),
+                    dst = in(reg) product[i..].as_mut_ptr(),
+                    in("rdx") factor,
+                    even = out(reg) _, odd = out(reg) _, lo = out(reg) _, zero = out(reg) _,
+                    options(nostack),
+                );
+            }
+        }
+        // Reduce the 96-limb product modulo 2^3072 - PRIME_DIFF. The carry
+        // after folding the high half is at most PRIME_DIFF and fits a second fold.
+        let mut carry = 0;
+        for (i, limb) in self.limbs.iter_mut().enumerate() {
+            let sum = (product[i + LIMBS] as u128) * (PRIME_DIFF as u128) + (product[i] as u128) + carry;
+            *limb = sum as u64;
+            carry = sum >> 64;
+        }
+        let mut add = carry as u64 * PRIME_DIFF;
+        for limb in &mut self.limbs {
+            let (sum, overflow) = limb.overflowing_add(add);
+            *limb = sum;
+            add = u64::from(overflow);
+            if !overflow {
+                break;
+            }
+        }
+        if add != 0 || self.is_overflow() {
             self.full_reduce();
         }
     }
@@ -306,6 +378,35 @@ mod tests {
     use alloc::vec::Vec;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
+
+    #[cfg(all(target_arch = "x86_64", feature = "std", not(miri)))]
+    #[test]
+    fn adx_product_matches_portable_at_reduction_boundaries() {
+        use super::{LIMBS, PRIME_DIFF, U3072};
+        use rand::{Rng, SeedableRng};
+        use rand_chacha::ChaCha8Rng;
+        if !(std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("adx")) {
+            return;
+        }
+        let mut rng = ChaCha8Rng::seed_from_u64(81);
+        let mut inputs = vec![U3072::zero(), U3072::one()];
+        for offset in [0, 1, PRIME_DIFF - 1, PRIME_DIFF, PRIME_DIFF + 1] {
+            let mut x = U3072 { limbs: [u64::MAX; LIMBS] };
+            x.limbs[0] -= offset;
+            inputs.push(x);
+        }
+        inputs.extend((0..64).map(|_| U3072 { limbs: core::array::from_fn(|_| rng.r#gen()) }));
+        for lhs in &inputs {
+            for rhs in &inputs {
+                let mut actual = *lhs;
+                let mut expected = *lhs;
+                // SAFETY: checked both features above.
+                unsafe { actual.mul_adx(rhs) };
+                expected.mul_portable(rhs);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     #[test]
     fn test_mul() {

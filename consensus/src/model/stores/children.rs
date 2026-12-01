@@ -5,10 +5,10 @@ use kaspa_database::prelude::BatchDbWriter;
 use kaspa_database::prelude::CachePolicy;
 use kaspa_database::prelude::CachedDbSetAccess;
 use kaspa_database::prelude::DB;
-use kaspa_database::prelude::DbWriter;
 use kaspa_database::prelude::ReadLock;
 use kaspa_database::prelude::StoreError;
 use kaspa_database::prelude::StoreResult;
+use kaspa_database::prelude::{DbSetAccess, DbWriter};
 use kaspa_database::registry::DatabaseStorePrefixes;
 use kaspa_hashes::Hash;
 use rocksdb::WriteBatch;
@@ -35,10 +35,9 @@ impl DbChildrenStore {
         let lvl_bytes = level.to_le_bytes();
         Self {
             _db: Arc::clone(&db),
-            access: CachedDbSetAccess::new(
-                db,
+            access: CachedDbSetAccess::with_access(
+                DbSetAccess::new_hash_set(db, DatabaseStorePrefixes::RelationsChildren.into_iter().chain(lvl_bytes).collect()),
                 cache_policy,
-                DatabaseStorePrefixes::RelationsChildren.into_iter().chain(lvl_bytes).collect(),
             ),
         }
     }

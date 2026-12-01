@@ -28,11 +28,12 @@ impl BlockProcessingMessage {
 pub enum VirtualStateProcessingMessage {
     Exit,
     Process(BlockTask, BlockResultSender),
+    CommittedBatch(Vec<(Hash, BlockResultSender)>),
 }
 
 impl VirtualStateProcessingMessage {
     pub fn is_processing_message(&self) -> bool {
-        matches!(self, VirtualStateProcessingMessage::Process(_, _))
+        !self.is_exit_message()
     }
 
     pub fn is_exit_message(&self) -> bool {

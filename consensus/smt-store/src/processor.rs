@@ -74,6 +74,62 @@ impl<F: Fn(Hash) -> bool> SmtStore for VersionedBranchReader<'_, F> {
     }
 }
 
+/// Negative branch lookups for consecutive committed selected-chain blocks in one replay.
+#[derive(Default)]
+pub struct ChainBranchAbsences {
+    tip: Option<Hash>,
+    min_blue_score: u64,
+    absent: BTreeSet<BranchKey>,
+}
+
+impl ChainBranchAbsences {
+    const LIMIT: usize = 64;
+
+    fn begin(&mut self, selected_parent: Hash, min_blue_score: u64) {
+        if self.tip != Some(selected_parent) || min_blue_score < self.min_blue_score {
+            self.absent.clear();
+        }
+        self.tip = None;
+        self.min_blue_score = min_blue_score;
+    }
+
+    fn advance(&mut self, tip: Hash, changes: &SmtNodeChanges) {
+        for (key, node) in changes {
+            if node.is_some() {
+                self.absent.remove(key);
+            } else if self.absent.len() < Self::LIMIT {
+                self.absent.insert(*key);
+            }
+        }
+        self.tip = Some(tip);
+    }
+}
+
+struct RememberAbsences<'a, S> {
+    reader: S,
+    pending: &'a dyn Fn(&BranchKey) -> Option<Option<Node>>,
+    absent: std::cell::RefCell<&'a mut BTreeSet<BranchKey>>,
+}
+
+impl<S: SmtStore> SmtStore for RememberAbsences<'_, S> {
+    type Error = S::Error;
+
+    fn get_node(&self, key: &BranchKey) -> Result<Option<Node>, Self::Error> {
+        let mut absent = self.absent.borrow_mut();
+        if absent.contains(key) {
+            return Ok(None);
+        }
+        let node = match (self.pending)(key) {
+            Some(node) => node,
+            None => self.reader.get_node(key)?,
+        };
+        if node.is_none() && absent.len() < ChainBranchAbsences::LIMIT {
+            absent.insert(*key);
+        }
+        Ok(node)
+    }
+}
+
 /// All versioned SMT DB stores with in-memory caches.
 pub struct SmtStores {
     pub branch_version: DbBranchVersionStore,
@@ -517,6 +573,33 @@ impl<'a> SmtProcessor<'a> {
     }
 
     pub fn build(self, is_canonical: impl Fn(Hash) -> bool) -> StoreResult<SmtBuild> {
+        let reader = VersionedBranchReader { stores: self.stores, bounds: self.bounds, is_canonical };
+        self.build_with_reader(&reader)
+    }
+
+    /// Only a direct child can inherit negative reads. The lower bound must advance or stay
+    /// fixed; no older entry can enter the visible window. The only new canonical versions
+    /// since the last build are precisely the changes that build produced.
+    pub fn build_for_chain(
+        self,
+        selected_parent: Hash,
+        current: Hash,
+        cache: &mut ChainBranchAbsences,
+        pending: impl Fn(&BranchKey) -> Option<Option<Node>>,
+        is_canonical: impl Fn(Hash) -> bool,
+    ) -> StoreResult<SmtBuild> {
+        cache.begin(selected_parent, self.bounds.min_blue_score);
+        let reader = VersionedBranchReader { stores: self.stores, bounds: self.bounds, is_canonical };
+        let build = self.build_with_reader(&RememberAbsences {
+            reader,
+            pending: &pending,
+            absent: std::cell::RefCell::new(&mut cache.absent),
+        })?;
+        cache.advance(current, &build.node_changes);
+        Ok(build)
+    }
+
+    fn build_with_reader(self, reader: &impl SmtStore<Error = StoreError>) -> StoreResult<SmtBuild> {
         if self.lane_changes.is_empty() {
             return Ok(SmtBuild {
                 root: self.current_lanes_root,
@@ -529,8 +612,7 @@ impl<'a> SmtProcessor<'a> {
         }
 
         let leaf_updates = self.lane_changes.to_leaf_updates();
-        let reader = VersionedBranchReader { stores: self.stores, bounds: self.bounds, is_canonical };
-        let (root, node_changes) = compute_root_update::<SeqCommitActiveNode, _>(&reader, self.current_lanes_root, leaf_updates)?;
+        let (root, node_changes) = compute_root_update::<SeqCommitActiveNode, _>(reader, self.current_lanes_root, leaf_updates)?;
         Ok(SmtBuild {
             root,
             node_changes,
@@ -555,6 +637,16 @@ pub struct SmtBuild {
 }
 
 impl SmtBuild {
+    /// The version this build will publish at this location, including branch tombstones.
+    pub fn branch_version(&self, key: &BranchKey) -> Option<Option<Node>> {
+        self.node_changes.get(key).copied()
+    }
+
+    /// Expirations only advance the active window and do not produce lane version rows.
+    pub fn lane_version(&self, key: &LaneKey) -> Option<LaneTipHash> {
+        self.lane_changes.changes.get(key).copied().flatten()
+    }
+
     pub fn lane_update_count(&self) -> usize {
         self.lane_changes.len()
     }
@@ -636,6 +728,45 @@ mod tests {
 
     fn bounds(target: u64, min: u64) -> SmtReadBounds {
         SmtReadBounds::new(target, min)
+    }
+
+    #[test]
+    fn chain_absences_follow_only_the_verified_parent_and_read_window() {
+        let (_life, db, stores) = make_stores();
+        let mut cache = ChainBranchAbsences::default();
+        let mut parent = hash(0);
+        let mut root = ZERO_HASH;
+        for (i, keys) in [vec![1u8, 19], vec![1, 19], vec![2, 23], vec![1, 21], vec![1, 19]].into_iter().enumerate() {
+            let bs = i as u64 + 1;
+            let current = hash(bs as u8);
+            let mut normal = SmtProcessor::new(&stores, bs, bounds(bs - 1, 0), root);
+            let mut accelerated = SmtProcessor::new(&stores, bs, bounds(bs - 1, 0), root);
+            for key in keys {
+                normal.update_lane(hash(key), hash((key as u64 + bs) as u8));
+                accelerated.update_lane(hash(key), hash((key as u64 + bs) as u8));
+            }
+            let original = normal.build(|_| true).unwrap();
+            let candidate = accelerated.build_for_chain(parent, current, &mut cache, |_| None, |_| true).unwrap();
+            assert_eq!(candidate.root, original.root);
+            assert_eq!(candidate.node_changes, original.node_changes);
+            let mut batch = WriteBatch::default();
+            root = original.flush(&stores, &mut batch, bs, current).unwrap();
+            db.write(batch).unwrap();
+            parent = current;
+        }
+        let absent = BranchKey::new(7, &hash(231));
+        cache.absent.insert(absent);
+        cache.begin(parent, 1);
+        assert!(cache.absent.contains(&absent));
+        cache.advance(hash(6), &[(absent, Some(Node::Internal(hash(3))))].into_iter().collect());
+        assert!(!cache.absent.contains(&absent));
+        cache.absent.insert(absent);
+        cache.begin(hash(5), 1);
+        assert!(cache.absent.is_empty());
+        cache.absent.insert(absent);
+        cache.advance(hash(7), &SmtNodeChanges::new());
+        cache.begin(hash(7), 0);
+        assert!(cache.absent.is_empty());
     }
 
     fn internal(h: Hash) -> Option<Node> {

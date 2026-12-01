@@ -70,6 +70,7 @@ name = "check_scripts"
 harness = false
 
 [features]
+cuda-schnorr = ["kaspa-txscript/cuda-schnorr"]
 html_reports = []
 devnet-prealloc = ["kaspa-consensus-core/devnet-prealloc"]
 test-smt-pruning-diagnostics = ["kaspa-smt-store/test-smt-pruning-diagnostics"]

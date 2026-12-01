@@ -4,7 +4,7 @@ use super::prelude::{Cache, DbKey, DbWriter};
 use parking_lot::{RwLock, RwLockReadGuard};
 use rocksdb::{IterateBounds, ReadOptions};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::hash_map::RandomState, fmt::Debug, hash::BuildHasher, marker::PhantomData, sync::Arc};
+use std::{collections::hash_map::RandomState, fmt::Debug, hash::BuildHasher, sync::Arc};
 
 use hashbrown::HashSet;
 
@@ -51,7 +51,11 @@ where
     W: BuildHasher + Default + Send + Sync,
 {
     pub fn new(db: Arc<DB>, cache_policy: CachePolicy, prefix: Vec<u8>) -> Self {
-        Self { inner: DbSetAccess::new(db, prefix), cache: Cache::new(cache_policy) }
+        Self::with_access(DbSetAccess::new(db, prefix), cache_policy)
+    }
+
+    pub fn with_access(inner: DbSetAccess<TKey, TData>, cache_policy: CachePolicy) -> Self {
+        Self { inner, cache: Cache::new(cache_policy) }
     }
 
     pub fn read_from_cache(&self, key: TKey) -> Option<ReadLock<HashSet<TData, W>>> {
@@ -113,7 +117,7 @@ where
     // DB bucket/path
     prefix: Vec<u8>,
 
-    _phantom: PhantomData<(TKey, TData)>,
+    element_key: fn(&[u8], &TKey, &TData) -> Result<DbKey, StoreError>,
 }
 
 impl<TKey, TData> DbSetAccess<TKey, TData>
@@ -122,7 +126,7 @@ where
     TData: Clone + std::hash::Hash + Eq + Send + Sync + DeserializeOwned + Serialize,
 {
     pub fn new(db: Arc<DB>, prefix: Vec<u8>) -> Self {
-        Self { db, prefix, _phantom: Default::default() }
+        Self { db, prefix, element_key: |prefix, key, data| Ok(DbKey::serialized_set_key(prefix, key, data)?) }
     }
 
     pub fn write(&self, mut writer: impl DbWriter, key: TKey, data: TData) -> Result<(), StoreError> {
@@ -131,7 +135,7 @@ where
     }
 
     fn get_db_key(&self, key: &TKey, data: &TData) -> Result<DbKey, StoreError> {
-        Ok(DbKey::serialized_set_key(&self.prefix, key, data)?)
+        (self.element_key)(&self.prefix, key, data)
     }
 
     pub fn delete_bucket(&self, mut writer: impl DbWriter, key: TKey) -> Result<(), StoreError> {
@@ -192,6 +196,16 @@ where
     }
 }
 
+impl<TKey> DbSetAccess<TKey, kaspa_hashes::Hash>
+where
+    TKey: Clone + std::hash::Hash + Eq + Send + Sync + AsRef<[u8]>,
+{
+    /// In bincode a Hash is a fixed tuple of 32 bytes, with no length prefix.
+    pub fn new_hash_set(db: Arc<DB>, prefix: Vec<u8>) -> Self {
+        Self { db, prefix, element_key: |prefix, key, hash| Ok(DbKey::new_with_bucket(prefix, key, hash)) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +215,20 @@ mod tests {
     };
     use kaspa_hashes::Hash;
     use rocksdb::WriteBatch;
+
+    #[test]
+    fn hash_set_keys_match_the_existing_bincode_layout() {
+        let (_life, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let old = DbSetAccess::<Hash, Hash>::new(db.clone(), vec![17, 1]);
+        let fast = DbSetAccess::<Hash, Hash>::new_hash_set(db.clone(), vec![17, 1]);
+        let parent = Hash::from(17u64);
+        let child = Hash::from_bytes([0x91; 32]);
+        assert_eq!(old.get_db_key(&parent, &child).unwrap().as_ref(), fast.get_db_key(&parent, &child).unwrap().as_ref());
+        old.write(DirectDbWriter::new(&db), parent, child).unwrap();
+        assert_eq!(fast.bucket_iterator(parent).next().unwrap().unwrap(), child);
+        fast.delete(DirectDbWriter::new(&db), parent, child).unwrap();
+        assert!(old.bucket_iterator(parent).next().is_none());
+    }
 
     #[test]
     fn test_delete_bucket() {

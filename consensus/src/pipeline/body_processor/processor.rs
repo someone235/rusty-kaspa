@@ -47,7 +47,10 @@ use rayon::{ThreadPool, prelude::*};
 use rocksdb::WriteBatch;
 use std::sync::{Arc, atomic::Ordering};
 
-type BodyJob = (BlockTask, BlockResultSender, BlockResultSender);
+const CPU_BATCH_BLOCKS: usize = 256;
+const CPU_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) type BodyJob = (BlockTask, BlockResultSender, BlockResultSender);
 
 pub struct BlockBodyProcessor {
     // Channels
@@ -139,6 +142,8 @@ impl BlockBodyProcessor {
     }
 
     pub fn worker(self: &Arc<BlockBodyProcessor>) {
+        #[cfg(feature = "cuda-schnorr")]
+        let mut outputs = super::recent_outputs::RecentOutputs::default();
         while let Ok(BlockProcessingMessage::Process(task, block_result, virtual_result)) = self.receiver.recv() {
             if !task.is_ordinary() || self.receiver.len() < 8 {
                 self.queue_job((task, block_result, virtual_result));
@@ -146,7 +151,12 @@ impl BlockBodyProcessor {
             }
             let mut jobs = vec![(task, block_result, virtual_result)];
             let mut exiting = false;
-            for msg in self.receiver.try_iter().take(63) {
+            #[cfg(feature = "cuda-schnorr")]
+            let device = !kaspa_txscript::schnorr_accelerator_unavailable();
+            #[cfg(not(feature = "cuda-schnorr"))]
+            let device = false;
+            let batch_size = if device { 1536 } else { CPU_BATCH_BLOCKS };
+            for msg in self.receiver.try_iter().take(batch_size - 1) {
                 match msg {
                     BlockProcessingMessage::Process(task, block_result, virtual_result) => {
                         jobs.push((task, block_result, virtual_result))
@@ -158,12 +168,23 @@ impl BlockBodyProcessor {
                 }
             }
             self.task_manager.wait_for_idle();
-            if let Some(masses) = self.try_commit_batch(&jobs) {
+            #[cfg(feature = "cuda-schnorr")]
+            let verification = device.then(|| outputs.prepare(self, &jobs)).flatten();
+            let masses = self.try_commit_batch(&jobs);
+            #[cfg(feature = "cuda-schnorr")]
+            if let Some(verification) = verification {
+                // No store or pruning guard is held here. A disconnected worker simply
+                // leaves the signature cache cold for downstream validation.
+                let _ = verification.recv();
+            }
+            if let Some(masses) = masses {
+                let mut committed = Vec::with_capacity(jobs.len());
                 for ((task, block_result, virtual_result), mass) in jobs.into_iter().zip(masses) {
                     self.report_body(task.block(), mass);
                     let _ = block_result.send(Ok(BlockStatus::StatusUTXOPendingVerification));
-                    self.sender.send(VirtualStateProcessingMessage::Process(task, virtual_result)).unwrap();
+                    committed.push((task.block().hash(), virtual_result));
                 }
+                self.sender.send(VirtualStateProcessingMessage::CommittedBatch(committed)).unwrap();
             } else {
                 for job in jobs {
                     self.queue_job(job);
@@ -198,7 +219,7 @@ impl BlockBodyProcessor {
         for (task, ..) in jobs {
             for tx in task.block().transactions.iter() {
                 bytes = bytes.checked_add(tx.estimate_mem_bytes())?;
-                if bytes > 4 * 1024 * 1024 {
+                if bytes > if cfg!(feature = "cuda-schnorr") { 3 * CPU_BATCH_BYTES } else { CPU_BATCH_BYTES } {
                     return None;
                 }
             }
