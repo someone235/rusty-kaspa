@@ -6,8 +6,9 @@ use crate::{
     model::stores::{
         block_transactions::BlockTransactionsStoreReader,
         daa::DaaStoreReader,
-        ghostdag::{CompactGhostdagData, GhostdagData},
+        ghostdag::{CompactGhostdagData, GhostdagData, GhostdagStoreReader},
         headers::HeaderStoreReader,
+        statuses::StatusesStoreReader,
     },
     processes::{
         pruning::PruningPointReply,
@@ -29,7 +30,7 @@ use kaspa_consensus_core::{
     hashing,
     header::Header,
     muhash::MuHashExtensions,
-    tx::{MutableTransaction, PopulatedTransaction, Transaction, ValidatedTransaction, VerifiableTransaction},
+    tx::{MutableTransaction, PopulatedTransaction, Transaction, UtxoEntry, ValidatedTransaction, VerifiableTransaction},
     utxo::{
         utxo_diff::UtxoDiff,
         utxo_view::{UtxoView, UtxoViewComposition},
@@ -38,11 +39,11 @@ use kaspa_consensus_core::{
 use kaspa_core::{info, trace};
 use kaspa_hashes::Hash;
 use kaspa_muhash::MuHash;
-use kaspa_utils::refs::Refs;
+use kaspa_utils::{mem_size::MemSizeEstimator, refs::Refs};
 
 use crate::model::services::seq_commit_accessor::SeqCommitAccessor;
 use rayon::prelude::*;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::{iter::once, ops::Deref};
 
 /// Per-lane activity and miner payload data extracted from a mergeset.
@@ -101,13 +102,135 @@ impl<'a> UtxoProcessingContext<'a> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct SignatureLookahead {
+    bodies: Vec<(Hash, std::sync::Arc<Vec<Transaction>>)>,
+    ready: Option<crossbeam_channel::Receiver<BlockHashSet>>,
+}
+
+impl SignatureLookahead {
+    pub(super) fn finish(&mut self) -> BlockHashSet {
+        self.ready.take().map(|ready| ready.recv().unwrap()).unwrap_or_default()
+    }
+}
+
 impl VirtualStateProcessor {
+    /// Warm exact signature-cache entries across pending chain blocks and their merge blocks.
+    /// These hints only affect scheduling. Every input is looked up and validated again against
+    /// its actual UTXO view when it reaches the chain.
+    pub(super) fn preverify_chain_signatures(
+        &self,
+        chain: &[(Hash, Hash)],
+        view: &impl UtxoView,
+        previous: &SignatureLookahead,
+    ) -> SignatureLookahead {
+        use kaspa_consensus_core::blockstatus::BlockStatus::StatusUTXOPendingVerification;
+        const MAX_BODIES: usize = 128;
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+        // The dedicated virtual coordinator can wait while workers run the next group.
+        // Callers already executing on that pool must leave its workers available.
+        if chain.len() < 4 || self.thread_pool.current_thread_index().is_some() {
+            return SignatureLookahead::default();
+        }
+        let mut bodies = Vec::new();
+        let mut bodies_left = MAX_BODIES;
+        let mut body_bytes = 0;
+        'chain: for &(_, block_hash) in chain {
+            if self.statuses_store.read().get(block_hash).unwrap() != StatusUTXOPendingVerification {
+                continue;
+            }
+            let ghostdag = self.ghostdag_store.get_data(block_hash).unwrap();
+            // Each non-selected merge block appears just once along this chain. The chain block's
+            // scripts are verified for its own qualification, before its children replay it.
+            for hash in once(block_hash).chain(ghostdag.unordered_mergeset_without_selected_parent()) {
+                if bodies_left == 0 {
+                    break 'chain;
+                }
+                bodies_left -= 1;
+                let Ok(txs) = self.block_transactions_store.get(hash) else {
+                    continue;
+                };
+                if txs.len() <= 1 {
+                    continue;
+                }
+                body_bytes += txs.iter().map(Transaction::estimate_mem_bytes).sum::<usize>();
+                if body_bytes > MAX_BYTES {
+                    break 'chain;
+                }
+                bodies.push((hash, txs));
+            }
+        }
+        if bodies.len() < 2 {
+            return SignatureLookahead::default();
+        }
+
+        // Neither the group's own outputs nor the preceding group's outputs are necessarily
+        // in the current view yet. Only the script and amount contribute to the signature hash.
+        let transactions_by_id: std::collections::HashMap<_, _> =
+            previous.bodies.iter().chain(&bodies).flat_map(|(_, txs)| txs.iter()).map(|tx| (tx.id(), tx)).collect();
+        let jobs: Vec<_> = bodies
+            .iter()
+            .map(|(hash, txs)| {
+                let entries: Vec<_> = txs[1..]
+                    .iter()
+                    .map(|tx| {
+                        let [input] = tx.inputs.as_slice() else {
+                            return None;
+                        };
+                        if input.signature_script.len() != 66 {
+                            return None;
+                        }
+                        let prev = &input.previous_outpoint;
+                        let entry = transactions_by_id
+                            .get(&prev.transaction_id)
+                            .and_then(|source| {
+                                source.outputs.get(prev.index as usize).map(|output| {
+                                    UtxoEntry::new(
+                                        output.value,
+                                        output.script_public_key.clone(),
+                                        0,
+                                        source.is_coinbase(),
+                                        output.covenant.map(|c| c.covenant_id),
+                                    )
+                                })
+                            })
+                            .or_else(|| view.get(prev))?;
+                        // Bound the size of queued script data. The validator checks the exact P2PK script.
+                        (entry.script_public_key.script().len() == 34).then_some(entry)
+                    })
+                    .collect();
+                (*hash, txs.clone(), entries)
+            })
+            .collect();
+
+        // Jobs own their candidate inputs, so state validation can mutate the diff while these
+        // signatures are being checked. At most one group's work overlaps the virtual worker.
+        let validator = self.transaction_validator.clone();
+        let (done, ready) = crossbeam_channel::bounded(1);
+        self.thread_pool.spawn(move || {
+            let cached: Vec<_> = jobs
+                .into_par_iter()
+                .filter_map(|(hash, txs, entries)| {
+                    let mut all_cached = true;
+                    for (tx, entry) in txs[1..].iter().zip(entries) {
+                        all_cached &= entry.is_some_and(|e| validator.preverify_p2pk_signature(tx, &e));
+                    }
+                    all_cached.then_some(hash)
+                })
+                .collect();
+            let _ = done.send(cached.into_iter().collect());
+        });
+        SignatureLookahead { bodies, ready: Some(ready) }
+    }
+
     /// Calculates UTXO state and transaction acceptance data relative to the selected parent state
     pub(super) fn calculate_utxo_state<V: UtxoView + Sync>(
         &self,
         ctx: &mut UtxoProcessingContext,
         selected_parent_utxo_view: &V,
         pov_daa_score: u64,
+        preverified_blocks: &BlockHashSet,
     ) {
         let selected_parent_transactions = self.block_transactions_store.get(ctx.selected_parent()).unwrap();
         let validated_coinbase = ValidatedTransaction::new_coinbase(&selected_parent_transactions[0]);
@@ -150,6 +273,7 @@ impl VirtualStateProcessor {
                     self.headers_store.get_daa_score(merged_block).unwrap(),
                     validation_flags,
                     ctx.selected_parent(),
+                    preverified_blocks.contains(&merged_block),
                 );
                 ctx.multiset_hash.combine(&inner_multiset);
                 validated
@@ -195,6 +319,7 @@ impl VirtualStateProcessor {
         ctx: &mut UtxoProcessingContext,
         selected_parent_utxo_view: &V,
         header: &Header,
+        signatures_cached: bool,
     ) -> BlockProcessResult<Option<kaspa_smt_store::processor::SmtBuild>> {
         // Verify header UTXO commitment
         let expected_commitment = ctx.multiset_hash.finalize();
@@ -258,6 +383,7 @@ impl VirtualStateProcessor {
             header.daa_score,
             TxValidationFlags::Full,
             ctx.selected_parent(),
+            signatures_cached,
         );
         if validated_transactions.len() < txs.len() - 1 {
             // Some non-coinbase transactions are invalid
@@ -297,62 +423,75 @@ impl VirtualStateProcessor {
         if hashing::tx::hash(coinbase) != hashing::tx::hash(&expected_coinbase) { Err(BadCoinbaseTransaction) } else { Ok(()) }
     }
 
-    /// Validates transactions against the provided `utxo_view` and returns a vector with all transactions
-    /// which passed the validation along with their original index within the containing block
+    /// Validate a block's independent non-coinbase transactions, retaining their original order and indices.
     pub(crate) fn validate_transactions_in_parallel<'a, V: UtxoView + Sync>(
         &self,
-        txs: &'a Vec<Transaction>,
+        txs: &'a [Transaction],
         utxo_view: &V,
         pov_daa_score: u64,
         block_daa_score: u64,
         flags: TxValidationFlags,
         selected_parent: Hash,
+        signatures_cached: bool,
     ) -> Vec<(ValidatedTransaction<'a>, u32)> {
-        if txs.len() == 1 {
-            return Vec::new();
+        let validate = |(i, tx): (usize, &'a Transaction)| {
+            self.validate_transaction_in_utxo_context(tx, utxo_view, pov_daa_score, block_daa_score, flags, selected_parent)
+                .ok()
+                .map(|validated| (validated, i as u32))
+        };
+        if Self::validate_inline(txs, flags, signatures_cached) {
+            txs.iter().enumerate().skip(1).filter_map(validate).collect()
+        } else {
+            self.thread_pool.install(|| txs.par_iter().enumerate().skip(1).filter_map(validate).collect())
         }
+    }
+
+    /// Accumulate accepted transactions directly into a MuHash per worker.
+    fn validate_transactions_with_muhash_in_parallel<'a, V: UtxoView + Sync>(
+        &self,
+        txs: &'a [Transaction],
+        utxo_view: &V,
+        pov_daa_score: u64,
+        block_daa_score: u64,
+        flags: TxValidationFlags,
+        selected_parent: Hash,
+        signatures_cached: bool,
+    ) -> (SmallVec<[(ValidatedTransaction<'a>, u32); 2]>, MuHash) {
+        let empty = || (SmallVec::new(), MuHash::new());
+        let accumulate = |(mut accepted, mut multiset): (SmallVec<[_; 2]>, MuHash), (i, tx): (usize, &'a Transaction)| {
+            if let Ok(validated) =
+                self.validate_transaction_in_utxo_context(tx, utxo_view, pov_daa_score, block_daa_score, flags, selected_parent)
+            {
+                multiset.add_transaction(&validated, pov_daa_score);
+                accepted.push((validated, i as u32));
+            }
+            (accepted, multiset)
+        };
+
+        if Self::validate_inline(txs, flags, signatures_cached) {
+            return txs.iter().enumerate().skip(1).fold(empty(), accumulate);
+        }
+
         self.thread_pool.install(|| {
-            txs
-                .par_iter() // We can do this in parallel without complications since block body validation already ensured
-                            // that all txs within each block are independent
+            txs.par_iter()
                 .enumerate()
-                .skip(1) // Skip the coinbase tx.
-                .filter_map(|(i, tx)| self.validate_transaction_in_utxo_context(tx, &utxo_view, pov_daa_score,block_daa_score, flags, selected_parent).ok().map(|vtx| (vtx, i as u32)))
-                .collect()
+                .skip(1)
+                .fold(empty, accumulate)
+                .reduce_with(|(mut accepted, mut multiset), (mut other, other_multiset)| {
+                    accepted.append(&mut other);
+                    multiset.combine(&other_multiset);
+                    (accepted, multiset)
+                })
+                .unwrap_or_else(empty)
         })
     }
 
-    /// Same as validate_transactions_in_parallel except during the iteration this will also
-    /// calculate the muhash in parallel for valid transactions
-    pub(crate) fn validate_transactions_with_muhash_in_parallel<'a, V: UtxoView + Sync>(
-        &self,
-        txs: &'a Vec<Transaction>,
-        utxo_view: &V,
-        pov_daa_score: u64,
-        block_daa_score: u64,
-        flags: TxValidationFlags,
-        selected_parent: Hash,
-    ) -> (SmallVec<[(ValidatedTransaction<'a>, u32); 2]>, MuHash) {
-        self.thread_pool.install(|| {
-            txs
-                .par_iter() // We can do this in parallel without complications since block body validation already ensured
-                            // that all txs within each block are independent
-                .enumerate()
-                .skip(1) // Skip the coinbase tx.
-                .filter_map(|(i, tx)| self.validate_transaction_in_utxo_context(tx, &utxo_view, pov_daa_score, block_daa_score, flags, selected_parent).ok().map(|vtx| {
-                    let mh = MuHash::from_transaction(&vtx, pov_daa_score);
-                    (smallvec![(vtx, i as u32)], mh)
-                }
-                ))
-                .reduce(
-                    || (smallvec![], MuHash::new()),
-                    |mut a, mut b| {
-                        a.0.append(&mut b.0);
-                        a.1.combine(&b.1);
-                        a
-                    },
-                )
-        })
+    fn validate_inline(txs: &[Transaction], flags: TxValidationFlags, signatures_cached: bool) -> bool {
+        // Replaying a short selected-parent batch skips scripts. For full validation, keep both
+        // concurrent signatures and multi-input script evaluation on the configured worker pool.
+        txs.len() <= 1
+            || ((signatures_cached || flags == TxValidationFlags::SkipScriptChecks) && txs.len() <= 17)
+            || (txs.len() == 2 && txs[1].inputs.len() <= 1)
     }
 
     /// Attempts to populate the transaction with UTXO entries and performs all utxo-related tx validations
@@ -662,6 +801,7 @@ impl VirtualStateProcessor {
 #[cfg(test)]
 mod tests {
     use itertools::Itertools;
+    use smallvec::smallvec;
 
     use super::*;
 
@@ -692,20 +832,20 @@ mod tests {
 
         let reduced: SmallVec<[u16; 2]> = data
             .par_iter()
-            .filter_map(|a: &u16| {
-                let chance: f64 = rand::random();
-                if chance < 0.05 {
-                    return None;
-                }
-                Some(smallvec![*a])
-            })
-            .reduce(
+            .fold(
                 || smallvec![],
-                |mut arr, mut curr_data| {
-                    arr.append(&mut curr_data);
+                |mut arr, a| {
+                    if rand::random::<f64>() >= 0.05 {
+                        arr.push(*a);
+                    }
                     arr
                 },
-            );
+            )
+            .reduce_with(|mut arr, mut other| {
+                arr.append(&mut other);
+                arr
+            })
+            .unwrap();
 
         println!("reduced len: {}", reduced.len());
 

@@ -37,8 +37,10 @@ use crate::{
     },
     params::Params,
     pipeline::{
-        ProcessingCounters, deps_manager::VirtualStateProcessingMessage, pruning_processor::processor::PruningProcessingMessage,
-        virtual_processor::utxo_validation::UtxoProcessingContext,
+        ProcessingCounters,
+        deps_manager::VirtualStateProcessingMessage,
+        pruning_processor::processor::PruningProcessingMessage,
+        virtual_processor::utxo_validation::{SignatureLookahead, UtxoProcessingContext},
     },
     processes::{
         coinbase::CoinbaseManager,
@@ -421,7 +423,31 @@ impl VirtualStateProcessor {
         let mut chain_block_counter = 0u64;
         let mut chain_disqualified_counter = 0u64;
         let mut lane_update_counter = 0u64;
-        for (selected_parent, current) in self.reachability_service.forward_chain_iterator(split_point, to, true).tuple_windows() {
+        let chain = self.reachability_service.forward_chain_iterator(split_point, to, true).tuple_windows().chunks(32);
+        let mut groups = (&chain).into_iter().map(|chunk| chunk.collect::<smallvec::SmallVec<[(Hash, Hash); 32]>>());
+        let mut pending = groups.next().map(|blocks| {
+            let work = self.preverify_chain_signatures(&blocks, &(&stores.utxo_set).compose(&*diff), &SignatureLookahead::default());
+            (blocks, work)
+        });
+        let mut blocks = smallvec::SmallVec::<[(Hash, Hash); 32]>::new().into_iter();
+        let mut preverified_blocks = BlockHashSet::default();
+        loop {
+            let Some((selected_parent, current)) = blocks.next() else {
+                let Some((group, mut work)) = pending.take() else {
+                    break;
+                };
+                preverified_blocks = work.finish();
+                pending = groups.next().map(|next| {
+                    let lookahead = if group[0].0 == diff_point {
+                        self.preverify_chain_signatures(&next, &(&stores.utxo_set).compose(&*diff), &work)
+                    } else {
+                        SignatureLookahead::default()
+                    };
+                    (next, lookahead)
+                });
+                blocks = group.into_iter();
+                continue;
+            };
             if selected_parent != diff_point {
                 // This indicates that the selected parent is disqualified, propagate up and continue
                 let statuses_guard = self.statuses_store.upgradable_read();
@@ -457,8 +483,13 @@ impl VirtualStateProcessor {
 
                     let mut ctx = UtxoProcessingContext::new(mergeset_data.into(), selected_parent_multiset_hash);
 
-                    self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, pov_daa_score);
-                    let res = self.verify_expected_utxo_state(&mut ctx, &selected_parent_utxo_view, &header);
+                    self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, pov_daa_score, &preverified_blocks);
+                    let res = self.verify_expected_utxo_state(
+                        &mut ctx,
+                        &selected_parent_utxo_view,
+                        &header,
+                        preverified_blocks.contains(&current),
+                    );
 
                     match res {
                         Err(rule_error) => {
@@ -572,7 +603,7 @@ impl VirtualStateProcessor {
         let virtual_past_median_time = self.window_manager.calc_past_median_time(&virtual_ghostdag_data)?.0;
 
         // Calc virtual UTXO state relative to selected parent
-        self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, virtual_daa_window.daa_score);
+        self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, virtual_daa_window.daa_score, &BlockHashSet::default());
 
         // Update the accumulated diff
         accumulated_diff.with_diff_in_place(&ctx.mergeset_diff).unwrap();
@@ -1568,6 +1599,7 @@ impl VirtualStateProcessor {
             new_pruning_point_header.daa_score,
             TxValidationFlags::Full,
             sp,
+            false,
         );
         if validated_transactions.len() < new_pruning_point_transactions.len() - 1 {
             // TODO: handle this failure together with pruning point body merkle validation, not as a

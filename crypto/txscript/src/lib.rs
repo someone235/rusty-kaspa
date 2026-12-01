@@ -101,8 +101,28 @@ enum Signature {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum PublicKey {
-    Schnorr(secp256k1::XOnlyPublicKey),
+    Schnorr([u8; 32]),
     Ecdsa(secp256k1::PublicKey),
+}
+
+// Several inputs can pay to the same key. Reuse its decompressed curve point
+// across script engines on a validation thread.
+fn parse_schnorr_key(key: &[u8]) -> Result<([u8; 32], secp256k1::XOnlyPublicKey), secp256k1::Error> {
+    type ParsedKey = ([u8; 32], secp256k1::XOnlyPublicKey);
+    thread_local! {
+        static LAST_KEY: std::cell::Cell<Option<ParsedKey>> = const { std::cell::Cell::new(None) };
+    }
+    let bytes: &[u8; 32] = key.try_into().map_err(|_| secp256k1::Error::InvalidPublicKey)?;
+    LAST_KEY.with(|last_key| {
+        if let Some(cached) = last_key.get()
+            && cached.0 == *bytes
+        {
+            return Ok(cached);
+        }
+        let parsed = (*bytes, secp256k1::XOnlyPublicKey::from_slice(bytes)?);
+        last_key.set(Some(parsed));
+        Ok(parsed)
+    })
 }
 
 // TODO: Make it pub(crate)
@@ -876,11 +896,12 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         F: FnOnce(&Reused) -> Hash,
     {
         self.consume_sig_op_cost(1)?;
-        let pk = secp256k1::XOnlyPublicKey::from_slice(key).map_err(|e| TxScriptError::InvalidPubkey(map_secp_error(e)))?;
+        let (key_bytes, pk) = parse_schnorr_key(key).map_err(|e| TxScriptError::InvalidPubkey(map_secp_error(e)))?;
         let sig = secp256k1::schnorr::Signature::from_slice(sig).map_err(|e| TxScriptError::InvalidSignature(map_secp_error(e)))?;
         let msg_hash = msg_hash(self.reused_values);
         let secp_msg = secp256k1::Message::from_digest(msg_hash.into());
-        let sig_cache_key = SigCacheKey { signature: Signature::Secp256k1(sig), pub_key: PublicKey::Schnorr(pk), message: secp_msg };
+        let sig_cache_key =
+            SigCacheKey { signature: Signature::Secp256k1(sig), pub_key: PublicKey::Schnorr(key_bytes), message: secp_msg };
 
         if let Some(valid) = self.sig_cache.get(&sig_cache_key) {
             Ok(valid)
@@ -1693,15 +1714,14 @@ mod tests {
                 is_valid: true,
             },
             KeyTestCase { name: "empty", key: &[], is_valid: false },
+            KeyTestCase { name: "32 bytes outside field", key: &[0xff; 32], is_valid: false },
         ];
 
-        for test in test_cases {
-            let check = secp256k1::XOnlyPublicKey::from_slice(test.key).is_ok();
-            if test.is_valid {
-                assert!(check, "checkSignatureLength test '{}' failed when it should have succeeded: {:?}", test.name, check)
-            } else {
-                assert!(!check, "checkSignatureEncoding test '{}' succeeded or failed on wrong format ({:?})", test.name, check)
-            }
+        for test in &test_cases {
+            let expected = secp256k1::XOnlyPublicKey::from_slice(test.key).map(|key| (key.serialize(), key));
+            assert_eq!(expected.is_ok(), test.is_valid, "{}", test.name);
+            assert_eq!(parse_schnorr_key(test.key), expected, "{}", test.name);
+            assert_eq!(parse_schnorr_key(test.key), expected, "{}", test.name);
         }
     }
 

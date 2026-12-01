@@ -1,55 +1,94 @@
-use indexmap::IndexMap;
-use parking_lot::RwLock;
-use rand::Rng;
+use parking_lot::Mutex;
 use std::{
     collections::hash_map::RandomState,
-    hash::BuildHasher,
+    hash::{BuildHasher, Hash},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-#[derive(Clone)]
-pub struct Cache<TKey: Clone + std::hash::Hash + Eq + Send + Sync, TData: Clone + Send + Sync, S = RandomState> {
-    // We use IndexMap and not HashMap, because it makes it cheaper to remove a random element when the cache is full.
-    map: Arc<RwLock<IndexMap<TKey, TData, S>>>,
+// A keyed hash selects one bucket. Within it, full key equality determines a hit.
+const BUCKET_SIZE: usize = 4;
+
+struct Bucket<K, V> {
+    entries: [Option<(K, V)>; BUCKET_SIZE],
+    next: usize,
+}
+
+impl<K, V> Default for Bucket<K, V> {
+    fn default() -> Self {
+        Self { entries: std::array::from_fn(|_| None), next: 0 }
+    }
+}
+
+struct CacheStorage<K, V, S> {
+    buckets: Box<[Mutex<Bucket<K, V>>]>,
     size: usize,
+    hasher: S,
+}
+
+impl<K: Hash, V, S: BuildHasher> CacheStorage<K, V, S> {
+    fn index(&self, key: &K) -> usize {
+        self.hasher.hash_one(key) as usize % self.buckets.len()
+    }
+}
+
+#[derive(Clone)]
+pub struct Cache<TKey: Clone + Hash + Eq + Send + Sync, TData: Clone + Send + Sync, S = RandomState> {
+    storage: Arc<CacheStorage<TKey, TData, S>>,
     counters: Arc<TxScriptCacheCounters>,
 }
 
-impl<TKey: Clone + std::hash::Hash + Eq + Send + Sync, TData: Clone + Send + Sync, S: BuildHasher + Default> Cache<TKey, TData, S> {
+impl<TKey: Clone + Hash + Eq + Send + Sync, TData: Clone + Send + Sync, S: BuildHasher + Default> Cache<TKey, TData, S> {
     pub fn new(size: u64) -> Self {
         Self::with_counters(size, Default::default())
     }
 
     pub fn with_counters(size: u64, counters: Arc<TxScriptCacheCounters>) -> Self {
-        Self {
-            map: Arc::new(RwLock::new(IndexMap::with_capacity_and_hasher(size as usize, S::default()))),
-            size: size as usize,
-            counters,
-        }
+        let size = size as usize;
+        let buckets = (0..size.div_ceil(BUCKET_SIZE)).map(|_| Mutex::new(Bucket::default())).collect();
+        Self { storage: Arc::new(CacheStorage { buckets, size, hasher: S::default() }), counters }
     }
 
     pub fn clear(&self) {
-        self.map.write().clear();
+        // Acquire every bucket in the same order so a concurrent clear, lookup or insert
+        // observes an atomic clear of the cache.
+        let mut guards = self.storage.buckets.iter().map(Mutex::lock).collect::<Vec<_>>();
+        for bucket in &mut guards {
+            **bucket = Bucket::default();
+        }
     }
 
     pub(crate) fn get(&self, key: &TKey) -> Option<TData> {
-        self.map.read().get(key).cloned().inspect(|_data| {
-            self.counters.get_counts.fetch_add(1, Ordering::Relaxed);
-        })
+        if self.storage.size == 0 {
+            return None;
+        }
+        let index = self.storage.index(key);
+        let bucket = self.storage.buckets[index].lock();
+        let (_, value) = bucket.entries.iter().flatten().find(|(stored, _)| stored == key)?;
+        let value = value.clone();
+        drop(bucket);
+        self.counters.get_counts.fetch_add(1, Ordering::Relaxed);
+        Some(value)
     }
 
     pub(crate) fn insert(&self, key: TKey, data: TData) {
-        if self.size == 0 {
+        if self.storage.size == 0 {
             return;
         }
-        let mut write_guard = self.map.write();
-        if write_guard.len() == self.size {
-            write_guard.swap_remove_index(rand::thread_rng().gen_range(0..self.size));
+        let index = self.storage.index(&key);
+        let mut bucket = self.storage.buckets[index].lock();
+        if let Some((_, value)) = bucket.entries.iter_mut().flatten().find(|(stored, _)| stored == &key) {
+            *value = data;
+        } else {
+            // Replace the oldest entry in this bucket, preserving recently warmed signatures.
+            let next = bucket.next;
+            bucket.entries[next] = Some((key, data));
+            let capacity = (self.storage.size - index * BUCKET_SIZE).min(BUCKET_SIZE);
+            bucket.next = if next + 1 == capacity { 0 } else { next + 1 };
         }
-        write_guard.insert(key, data);
+        drop(bucket);
         self.counters.insert_counts.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -89,5 +128,43 @@ impl core::ops::Sub for &TxScriptCacheCountersSnapshot {
             insert_counts: self.insert_counts.saturating_sub(rhs.insert_counts),
             get_counts: self.get_counts.saturating_sub(rhs.get_counts),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::{BuildHasherDefault, Hasher};
+
+    // Map all keys to the final, partially filled bucket when the cache size is six.
+    #[derive(Default)]
+    struct ConstantHasher;
+    impl Hasher for ConstantHasher {
+        fn finish(&self) -> u64 {
+            1
+        }
+        fn write(&mut self, _: &[u8]) {}
+    }
+    type CollidingCache = Cache<u32, bool, BuildHasherDefault<ConstantHasher>>;
+
+    #[test]
+    fn cache_collisions_and_capacity() {
+        let cache = CollidingCache::new(6);
+        cache.insert(1, false);
+        cache.insert(2, true);
+        cache.insert(2, false);
+        assert_eq!(cache.get(&1), Some(false));
+        assert_eq!(cache.get(&2), Some(false));
+        assert_eq!(cache.get(&3), None);
+        cache.insert(3, true);
+        assert_eq!(cache.get(&1), None);
+        assert_eq!(cache.get(&2), Some(false));
+        assert_eq!(cache.get(&3), Some(true));
+        let other = cache.clone();
+        other.clear();
+        assert_eq!(cache.get(&3), None);
+        let disabled = CollidingCache::new(0);
+        disabled.insert(1, true);
+        assert_eq!(disabled.get(&1), None);
     }
 }

@@ -2,10 +2,11 @@ use crate::constants::{MAX_SOMPI, SEQUENCE_LOCK_TIME_DISABLED, SEQUENCE_LOCK_TIM
 use kaspa_consensus_core::{
     hashing::sighash::{SigHashReusedValuesSync, SigHashReusedValuesUnsync},
     mass::Gram,
-    tx::{TransactionInput, VerifiableTransaction},
+    tx::{PopulatedTransaction, Transaction, TransactionInput, UtxoEntry, VerifiableTransaction},
 };
 use kaspa_txscript::{
     EngineCtx, EngineCtxSync, EngineCtxUnsync, EngineFlags, SeqCommitAccessor, TxScriptEngine, covenants::CovenantsContext,
+    opcodes::codes::OpData65, script_class::ScriptClass,
 };
 use kaspa_txscript_errors::TxScriptError;
 use rayon::ThreadPool;
@@ -171,6 +172,24 @@ impl TransactionValidator {
         let flags: EngineFlags = EngineFlags { sigop_script_units: Gram(self.mass_per_sig_op).into() };
 
         check_scripts(tx, ctx, flags)
+    }
+
+    /// Warm the signature cache for a standard Schnorr spend with a candidate previous output.
+    /// Validation still executes the script against the authoritative UTXO. A different amount
+    /// or script changes the signed message and therefore the cache key.
+    #[must_use]
+    pub(crate) fn preverify_p2pk_signature(&self, tx: &Transaction, entry: &UtxoEntry) -> bool {
+        let [input] = tx.inputs.as_slice() else { return false };
+        if input.signature_script.len() != 66
+            || input.signature_script[0] != OpData65
+            || ScriptClass::from_script(&entry.script_public_key) != ScriptClass::PubKey
+        {
+            return false;
+        }
+        let tx = PopulatedTransaction::new(tx, vec![entry.clone()]);
+        let reused = SigHashReusedValuesUnsync::new();
+        let flags = EngineFlags { sigop_script_units: Gram(self.mass_per_sig_op).into() };
+        check_scripts_sequential(&tx, EngineCtx::new(&self.sig_cache).with_reused(&reused), flags).is_ok()
     }
 
     fn check_covenant_info(&self, tx: &impl VerifiableTransaction, _block_daa_score: u64) -> TxResult<CovenantsContext> {
@@ -490,6 +509,7 @@ mod tests {
         let mut params = MAINNET_PARAMS.clone();
         params.max_tx_inputs = 10;
         params.max_tx_outputs = 15;
+        let counters = std::sync::Arc::new(kaspa_txscript::caches::TxScriptCacheCounters::default());
         let tv = TransactionValidator::new_for_tests(
             params.max_tx_inputs,
             params.max_tx_outputs,
@@ -498,7 +518,7 @@ mod tests {
             params.coinbase_payload_script_public_key_max_len,
             params.coinbase_maturity(),
             params.ghostdag_k(),
-            Default::default(),
+            counters.clone(),
         );
 
         let prev_tx_id = TransactionId::from_str("746915c8dfc5e1550eacbe1d87625a105750cf1a65aaddd1baa60f8bcf7e953c").unwrap();
@@ -549,7 +569,17 @@ mod tests {
         );
 
         let flags = Default::default();
+        let mut wrong_entry = populated_tx.entries[0].clone();
+        wrong_entry.amount += 1;
+        assert!(!tv.preverify_p2pk_signature(&tx, &wrong_entry));
+        assert!(tv.preverify_p2pk_signature(&tx, &populated_tx.entries[0]));
         tv.check_scripts(&populated_tx, Default::default(), flags, None).expect("Signature check failed");
+        assert_eq!(
+            tv.check_scripts(&PopulatedTransaction::new(&tx, vec![wrong_entry]), Default::default(), flags, None),
+            Err(TxRuleError::SignatureInvalid(TxScriptError::EvalFalse))
+        );
+        assert_eq!(counters.snapshot().insert_counts, 2);
+        assert_eq!(counters.snapshot().get_counts, 2);
 
         // Test a tx with 2 inputs to cover parallelism split points in inner script checking code
         let (tx2, entries2) = duplicate_input(&tx, &populated_tx.entries);
