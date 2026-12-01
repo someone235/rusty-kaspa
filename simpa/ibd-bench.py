@@ -23,12 +23,12 @@ ARGS = ["--testnet11", "--bps=10", "--delay=0.2", "--miners=1", "--tpb=8",
 TIMER = re.compile(r"Total validation time: ([\d.]+)(ms|s), (header|block) processing rate:")
 
 
-def replay(database, binary, devices=None):
+def replay(database, binary, devices=None, worker_args=()):
     with tempfile.TemporaryDirectory(dir=database.parent) as temp:
         source = Path(temp) / "source"
         shutil.copytree(database, source)
         result = subprocess.run(
-            [binary, *ARGS, "--headers-first", "--input-dir", source],
+            [binary, *ARGS, *worker_args, "--headers-first", "--input-dir", source],
             env={**os.environ, "TMPDIR": temp}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
     timers = {phase: float(value) / (1000 if unit == "ms" else 1) for value, unit, phase in TIMER.findall(result.stdout)}
@@ -51,9 +51,19 @@ def main():
     parser.add_argument("--generate", action="store_true", help="create the database before replay (destination must be new)")
     parser.add_argument("--fixture-tool", type=Path, help="fresh-key-capable Simpa for generation and fixture checks (defaults to the last binary)")
     parser.add_argument("--seconds", type=float, default=60, help="minimum timed validation per build (0 for one replay)")
+    parser.add_argument("--processors-threads", type=int, help="use this header/body worker count for every measured build")
+    parser.add_argument("--virtual-threads", type=int, help="use this virtual worker count for every measured build")
     args = parser.parse_args()
     if not math.isfinite(args.seconds) or args.seconds < 0:
         parser.error("--seconds must be finite and nonnegative")
+    worker_args = []
+    for name, count in [("processors-threads", args.processors_threads), ("virtual-threads", args.virtual_threads)]:
+        if count is not None:
+            if count < 1:
+                parser.error(f"--{name} must be positive")
+            worker_args.append(f"--{name}={count}")
+    if worker_args:
+        print(f"Replay worker settings for all builds: {' '.join(worker_args)}", flush=True)
     database = args.database.resolve()
     binaries = [path.resolve() for path in [args.baseline, *args.candidate]]
     fixture_tool = args.fixture_tool.resolve() if args.fixture_tool else binaries[-1]
@@ -87,7 +97,7 @@ def main():
         if cycle % 2:
             order.reverse()
         for i in order:
-            header, body, transactions = replay(database, binaries[i], devices[i])
+            header, body, transactions = replay(database, binaries[i], devices[i], worker_args)
             if tx_count is not None and transactions != tx_count:
                 raise RuntimeError("Transaction count changed between replays")
             tx_count = transactions
