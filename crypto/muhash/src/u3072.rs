@@ -177,38 +177,97 @@ impl U3072 {
     #[target_feature(enable = "bmi2,adx")]
     unsafe fn mul_adx(&mut self, other: &Self) {
         const { assert!(LIMBS == 48) };
-        let mut product = [0u64; 2 * LIMBS];
-        for (i, &factor) in other.limbs.iter().enumerate() {
-            // Accumulate a 48-limb row. ADCX propagates the carry from the
-            // preceding high half, ADOX the carry from the existing row.
-            // SAFETY: a has 48 readable limbs. Starting at i <= 47, dst has
-            // 49 writable limbs including the final carry. The arrays do not overlap.
-            unsafe {
-                core::arch::asm!(
-                    "xor {even:e}, {even:e}",
-                    "mov {zero:e}, {even:e}",
-                    ".set disp, 0",
-                    ".rept 24",
-                    "mulx {odd}, {lo}, qword ptr [{a} + disp]",
-                    "adcx {lo}, {even}",
-                    "adox {lo}, qword ptr [{dst} + disp]",
-                    "mov qword ptr [{dst} + disp], {lo}",
-                    "mulx {even}, {lo}, qword ptr [{a} + disp + 8]",
-                    "adcx {lo}, {odd}",
-                    "adox {lo}, qword ptr [{dst} + disp + 8]",
-                    "mov qword ptr [{dst} + disp + 8], {lo}",
-                    ".set disp, disp + 16",
-                    ".endr",
-                    "adcx {even}, {zero}",
-                    "adox {even}, {zero}",
-                    "mov qword ptr [{dst} + 384], {even}",
-                    a = in(reg) self.limbs.as_ptr(),
-                    dst = in(reg) product[i..].as_mut_ptr(),
-                    in("rdx") factor,
-                    even = out(reg) _, odd = out(reg) _, lo = out(reg) _, zero = out(reg) _,
-                    options(nostack),
-                );
+
+        #[target_feature(enable = "bmi2,adx")]
+        unsafe fn half_product(a: &[u64; 24], b: &[u64; 24]) -> [u64; 48] {
+            let mut product = [0; 48];
+            for (i, &factor) in b.iter().enumerate() {
+                // Accumulate a 24-limb row. ADCX propagates the carry from the
+                // preceding high half, ADOX the carry from the existing row.
+                // SAFETY: a has 24 readable limbs. Starting at i <= 23, dst has
+                // 25 writable limbs including the final carry. The arrays do not overlap.
+                unsafe {
+                    core::arch::asm!(
+                        "xor {even:e}, {even:e}",
+                        "mov {zero:e}, {even:e}",
+                        ".set disp, 0",
+                        ".rept 12",
+                        "mulx {odd}, {lo}, qword ptr [{a} + disp]",
+                        "adcx {lo}, {even}",
+                        "adox {lo}, qword ptr [{dst} + disp]",
+                        "mov qword ptr [{dst} + disp], {lo}",
+                        "mulx {even}, {lo}, qword ptr [{a} + disp + 8]",
+                        "adcx {lo}, {odd}",
+                        "adox {lo}, qword ptr [{dst} + disp + 8]",
+                        "mov qword ptr [{dst} + disp + 8], {lo}",
+                        ".set disp, disp + 16",
+                        ".endr",
+                        "adcx {even}, {zero}",
+                        "adox {even}, {zero}",
+                        "mov qword ptr [{dst} + 192], {even}",
+                        a = in(reg) a.as_ptr(),
+                        dst = in(reg) product[i..].as_mut_ptr(),
+                        in("rdx") factor,
+                        even = out(reg) _, odd = out(reg) _, lo = out(reg) _, zero = out(reg) _,
+                        options(nostack),
+                    );
+                }
             }
+            product
+        }
+
+        fn absolute_difference(a: &[u64; 24], b: &[u64; 24]) -> ([u64; 24], bool) {
+            let negative = a.iter().rev().cmp(b.iter().rev()).is_lt();
+            let (larger, smaller) = if negative { (b, a) } else { (a, b) };
+            let mut borrow = false;
+            let difference = core::array::from_fn(|i| {
+                let (value, next) = larger[i].borrowing_sub(smaller[i], borrow);
+                borrow = next;
+                value
+            });
+            (difference, negative)
+        }
+
+        // Karatsuba with B = 2^1536. The coefficient of B is low + high
+        // minus the signed product (a_high - a_low) * (b_high - b_low).
+        let [a_low, a_high] = self.limbs.as_chunks::<24>().0 else { unreachable!() };
+        let [b_low, b_high] = other.limbs.as_chunks::<24>().0 else { unreachable!() };
+        let (a_diff, a_negative) = absolute_difference(a_high, a_low);
+        let (b_diff, b_negative) = absolute_difference(b_high, b_low);
+        // SAFETY: this function requires the same CPU features as half_product.
+        let (low, high, difference) =
+            unsafe { (half_product(a_low, b_low), half_product(a_high, b_high), half_product(&a_diff, &b_diff)) };
+        let mut middle = [0u64; 49];
+        let mut carry = false;
+        for i in 0..48 {
+            (middle[i], carry) = low[i].carrying_add(high[i], carry);
+        }
+        middle[48] = u64::from(carry);
+        carry = false;
+        if a_negative == b_negative {
+            for i in 0..48 {
+                (middle[i], carry) = middle[i].borrowing_sub(difference[i], carry);
+            }
+            middle[48] -= u64::from(carry);
+        } else {
+            for i in 0..48 {
+                (middle[i], carry) = middle[i].carrying_add(difference[i], carry);
+            }
+            middle[48] += u64::from(carry);
+        }
+
+        let mut product = [0; 2 * LIMBS];
+        product[..48].copy_from_slice(&low);
+        product[48..].copy_from_slice(&high);
+        carry = false;
+        for (limb, term) in product[24..].iter_mut().zip(middle) {
+            (*limb, carry) = limb.carrying_add(term, carry);
+        }
+        for limb in &mut product[73..] {
+            if !carry {
+                break;
+            }
+            (*limb, carry) = limb.overflowing_add(1);
         }
         // Reduce the 96-limb product modulo 2^3072 - PRIME_DIFF. The carry
         // after folding the high half is at most PRIME_DIFF and fits a second fold.
@@ -394,6 +453,11 @@ mod tests {
             let mut x = U3072 { limbs: [u64::MAX; LIMBS] };
             x.limbs[0] -= offset;
             inputs.push(x);
+        }
+        // Exercise both signs and zero in the middle Karatsuba term, including
+        // products whose carry crosses the boundary between the two halves.
+        for (low, high) in [(0, u64::MAX), (u64::MAX, 0), (u64::MAX - 1, u64::MAX), (17, 17)] {
+            inputs.push(U3072 { limbs: core::array::from_fn(|i| if i < 24 { low } else { high }) });
         }
         inputs.extend((0..64).map(|_| U3072 { limbs: core::array::from_fn(|_| rng.r#gen()) }));
         for lhs in &inputs {

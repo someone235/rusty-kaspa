@@ -3305,7 +3305,6 @@ dependencies = [
 name = "kaspa-consensus-core"
 version = "2.1.0"
 dependencies = [
- "ahash",
  "arc-swap",
  "async-trait",
  "bincode",

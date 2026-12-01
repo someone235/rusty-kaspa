@@ -2,9 +2,6 @@ use super::utxo_view::UtxoView;
 use crate::HashMap;
 use crate::tx::*;
 
-#[cfg(all(feature = "std", not(target_family = "wasm")))]
-pub type UtxoCollection = HashMap<TransactionOutpoint, UtxoEntry, ahash::RandomState>;
-#[cfg(any(not(feature = "std"), target_family = "wasm"))]
 pub type UtxoCollection = HashMap<TransactionOutpoint, UtxoEntry>;
 
 pub trait UtxoCollectionExtensions {
@@ -31,6 +28,10 @@ pub trait UtxoCollectionExtensions {
 impl UtxoView for UtxoCollection {
     fn get(&self, outpoint: &TransactionOutpoint) -> Option<UtxoEntry> {
         self.get(outpoint).cloned()
+    }
+
+    fn contains_entry(&self, outpoint: &TransactionOutpoint, expected: &UtxoEntry) -> bool {
+        self.get(outpoint) == Some(expected)
     }
 }
 

@@ -161,7 +161,7 @@ impl VerifiedBlock {
         txs: &'a [Transaction],
         view: &impl UtxoView,
         context: ValidationContext,
-        mut accept: impl FnMut(&'a Transaction, UtxoEntry, u64, u32),
+        mut accept: impl FnMut(&'a Transaction, &UtxoEntry, u64, u32),
     ) -> bool {
         if self.context != context || !std::ptr::eq(txs, self.transactions.as_slice()) {
             return false;
@@ -170,13 +170,10 @@ impl VerifiedBlock {
             let [input] = tx.inputs.as_slice() else {
                 return false;
             };
-            let Some(entry) = view.get(&input.previous_outpoint) else {
-                return false;
-            };
-            if entry != checked.entry || tx.storage_mass() != checked.storage_mass {
+            if !view.contains_entry(&input.previous_outpoint, &checked.entry) || tx.storage_mass() != checked.storage_mass {
                 return false;
             }
-            accept(tx, entry, checked.fee, (i + 1) as u32);
+            accept(tx, &checked.entry, checked.fee, (i + 1) as u32);
         }
         true
     }
@@ -189,7 +186,7 @@ impl VerifiedBlock {
     ) -> Option<Vec<(ValidatedTransaction<'a>, u32)>> {
         let mut accepted = Vec::new();
         self.check_inputs(txs, view, context, |tx, entry, fee, index| {
-            accepted.push((ValidatedTransaction::new(PopulatedTransaction::new(tx, vec![entry]), fee), index));
+            accepted.push((ValidatedTransaction::new(PopulatedTransaction::new(tx, vec![entry.clone()]), fee), index));
         })
         .then_some(accepted)
     }
@@ -299,7 +296,7 @@ impl PreparedMergeset {
                 return false;
             }
         }
-        if self.external_inputs.iter().any(|(outpoint, expected)| view.get(outpoint).as_ref() != Some(expected)) {
+        if self.external_inputs.iter().any(|(outpoint, expected)| !view.contains_entry(outpoint, expected)) {
             return false;
         }
         true

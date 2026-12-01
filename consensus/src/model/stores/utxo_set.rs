@@ -148,6 +148,10 @@ impl UtxoView for DbUtxoSetStore {
     fn get(&self, outpoint: &TransactionOutpoint) -> Option<UtxoEntry> {
         UtxoSetStoreReader::get(self, outpoint).map(|v| v.as_ref().clone()).optional().unwrap()
     }
+
+    fn contains_entry(&self, outpoint: &TransactionOutpoint, expected: &UtxoEntry) -> bool {
+        UtxoSetStoreReader::get(self, outpoint).optional().unwrap().as_deref() == Some(expected)
+    }
 }
 
 impl UtxoSetStoreReader for DbUtxoSetStore {
