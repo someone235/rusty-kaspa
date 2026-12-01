@@ -76,10 +76,16 @@ impl StatusesStoreBatchExtensions for Arc<RwLock<DbStatusesStore>> {
 
 impl StatusesStoreReader for DbStatusesStore {
     fn get(&self, hash: Hash) -> StoreResult<BlockStatus> {
+        if let Some(status) = super::header_staging::status(self, hash) {
+            return Ok(status);
+        }
         self.access.read(hash)
     }
 
     fn has(&self, hash: Hash) -> StoreResult<bool> {
+        if super::header_staging::status(self, hash).is_some() {
+            return Ok(true);
+        }
         self.access.has(hash)
     }
 }

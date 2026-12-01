@@ -56,8 +56,16 @@ impl DbAcceptanceDataStore {
         if self.access.has(hash)? {
             return Err(StoreError::HashAlreadyExists(hash));
         }
-        self.access.write(BatchDbWriter::new(batch), hash, AcceptanceDataEntry(acceptance_data))?;
-        Ok(())
+        self.set_batch(batch, hash, acceptance_data)
+    }
+
+    pub(crate) fn set_batch(
+        &self,
+        batch: &mut WriteBatch,
+        hash: Hash,
+        acceptance_data: Arc<AcceptanceData>,
+    ) -> Result<(), StoreError> {
+        self.access.write(BatchDbWriter::new(batch), hash, AcceptanceDataEntry(acceptance_data))
     }
 
     pub fn delete_batch(&self, batch: &mut WriteBatch, hash: Hash) -> Result<(), StoreError> {

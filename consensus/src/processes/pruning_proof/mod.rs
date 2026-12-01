@@ -83,6 +83,8 @@ impl<T> Clone for CachedPruningPointData<T> {
 }
 
 pub struct PruningProofManager {
+    /// Serializes imports that populate primary header stores against header validation.
+    pub(crate) header_import_lock: Arc<RwLock<()>>,
     db: Arc<DB>,
 
     headers_store: Arc<DbHeadersStore>,
@@ -162,6 +164,7 @@ impl PruningProofManager {
             window_manager,
             parents_manager,
 
+            header_import_lock: Default::default(),
             cached_proof: Mutex::new(None),
             cached_anticone: Mutex::new(None),
 
@@ -178,6 +181,7 @@ impl PruningProofManager {
     }
 
     pub fn import_pruning_points(&self, pruning_points: &[Arc<Header>]) -> PruningImportResult<()> {
+        let _import = self.header_import_lock.write();
         let unique_count = pruning_points.iter().map(|h| h.hash).unique().count();
         if unique_count < pruning_points.len() {
             return Err(PruningImportError::DuplicatedPastPruningPoints(pruning_points.len() - unique_count));

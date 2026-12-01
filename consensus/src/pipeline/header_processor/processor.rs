@@ -16,7 +16,8 @@ use crate::{
             daa::DbDaaStore,
             depth::DbDepthStore,
             ghostdag::{DbGhostdagStore, GhostdagData, GhostdagStoreReader},
-            headers::DbHeadersStore,
+            header_staging::{self, HeaderWrites, StagedHeader},
+            headers::{DbHeadersStore, HeaderWithBlockLevel},
             headers_selected_tip::{DbHeadersSelectedTipStore, HeadersSelectedTipStoreReader},
             pruning::{DbPruningStore, PruningStoreReader},
             reachability::{DbReachabilityStore, StagingReachabilityStore},
@@ -25,7 +26,7 @@ use crate::{
         },
     },
     params::Params,
-    pipeline::deps_manager::{BlockProcessingMessage, BlockTask, BlockTaskDependencyManager, TaskId},
+    pipeline::deps_manager::{BlockProcessingMessage, BlockResultSender, BlockTask, BlockTaskDependencyManager, TaskId},
     processes::{ghostdag::ordering::SortableBlock, reachability::inquirer as reachability, relations::RelationsStoreExtensions},
 };
 use crossbeam_channel::{Receiver, Sender};
@@ -37,13 +38,14 @@ use kaspa_consensus_core::{
     config::genesis::GenesisBlock,
     header::Header,
 };
-use kaspa_consensusmanager::SessionLock;
-use kaspa_database::prelude::{StoreResultExt, StoreResultUnitExt};
+use kaspa_consensusmanager::{SessionLock, SessionReadGuard};
+use kaspa_database::prelude::{BatchDbWriter, StoreResultExt, StoreResultUnitExt};
 use kaspa_hashes::Hash;
 use kaspa_utils::vec::VecExtensions;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use rayon::ThreadPool;
-use rocksdb::WriteBatch;
+use rocksdb::{WriteBatch, WriteBatchIterator};
+use std::ops::Range;
 use std::sync::{Arc, atomic::Ordering};
 
 use super::super::{MAX_INLINE_BLOCKS, ProcessingCounters};
@@ -96,7 +98,7 @@ impl HeaderProcessingContext {
     }
 }
 
-/// A batch holds at most 128 topologically ordered headers. The transitive past of each new
+/// The most recent 128 topologically ordered headers are tracked. The transitive past of each new
 /// block, restricted to blocks newly inserted in this batch, fits in one word. All other
 /// known parents predate the batch and therefore cannot contain any of its new blocks in their past.
 #[derive(Default)]
@@ -107,6 +109,9 @@ struct HeaderBatchContext {
 
 impl HeaderBatchContext {
     fn insert(&mut self, hash: Hash, parents: &[Hash]) {
+        if self.ancestry.len() == u128::BITS as usize {
+            self.ancestry.clear();
+        }
         let bit = 1u128 << self.ancestry.len();
         let past = parents.iter().filter_map(|p| self.ancestry.get(p)).fold(bit, |bits, &(_, past)| bits | past);
         self.ancestry.insert(hash, (bit, past));
@@ -115,6 +120,56 @@ impl HeaderBatchContext {
     fn is_ancestor(&self, ancestor: Hash, descendant: Hash) -> Option<bool> {
         Some(self.ancestry.get(&ancestor)?.0 & self.ancestry.get(&descendant)?.1 != 0)
     }
+}
+
+/// Keep neighboring keys together in the RocksDB memtable. The iterator gives borrowed
+/// keys and values from the batch data; record their ranges so sorting need not copy rows.
+fn order_header_writes(batch: WriteBatch) -> WriteBatch {
+    struct Entries<'a> {
+        bytes: &'a [u8],
+        rows: Vec<(Range<usize>, Option<Range<usize>>)>,
+    }
+    impl Entries<'_> {
+        fn range(&self, slice: &[u8]) -> Option<Range<usize>> {
+            if slice.is_empty() {
+                return Some(0..0);
+            }
+            let start = slice.as_ptr().addr().checked_sub(self.bytes.as_ptr().addr())?;
+            let end = start.checked_add(slice.len())?;
+            (end <= self.bytes.len()).then_some(start..end)
+        }
+    }
+    impl WriteBatchIterator for Entries<'_> {
+        fn put(&mut self, key: &[u8], value: &[u8]) {
+            if let (Some(key), Some(value)) = (self.range(key), self.range(value)) {
+                self.rows.push((key, Some(value)));
+            }
+        }
+        fn delete(&mut self, key: &[u8]) {
+            if let Some(key) = self.range(key) {
+                self.rows.push((key, None));
+            }
+        }
+    }
+
+    let bytes = batch.data();
+    let mut entries = Entries { bytes, rows: Vec::with_capacity(batch.len()) };
+    batch.iterate(&mut entries);
+    if entries.rows.len() != batch.len() {
+        // Preserve the original if a future store adds other operation types.
+        return batch;
+    }
+    // Stable ordering preserves the meaning of successive operations on the same key.
+    entries.rows.sort_by(|(a, _), (b, _)| bytes[a.clone()].cmp(&bytes[b.clone()]));
+    let mut ordered = WriteBatch::with_capacity_bytes(bytes.len());
+    for (key, value) in entries.rows {
+        if let Some(value) = value {
+            ordered.put(&bytes[key], &bytes[value]);
+        } else {
+            ordered.delete(&bytes[key]);
+        }
+    }
+    ordered
 }
 
 pub struct HeaderProcessor {
@@ -162,6 +217,7 @@ pub struct HeaderProcessor {
 
     // Pruning lock
     pruning_lock: SessionLock,
+    proof_import_lock: Arc<RwLock<()>>,
 
     // Dependency manager
     task_manager: BlockTaskDependencyManager<Option<HeaderPow>>,
@@ -212,6 +268,7 @@ impl HeaderProcessor {
 
             task_manager: BlockTaskDependencyManager::new(),
             pruning_lock,
+            proof_import_lock: services.pruning_proof_manager.header_import_lock.clone(),
             counters,
 
             timestamp_deviation_tolerance: params.timestamp_deviation_tolerance,
@@ -228,7 +285,7 @@ impl HeaderProcessor {
             if matches!(&msg, BlockProcessingMessage::Process(t, ..) if t.is_ordinary() && t.block().is_header_only())
                 && self.receiver.len() >= 16
             {
-                let batch: Vec<_> = std::iter::once(msg).chain(self.receiver.try_iter().take(127)).collect();
+                let batch: Vec<_> = std::iter::once(msg).chain(self.receiver.try_iter().take(511)).collect();
                 // The usual IBD stream arrives in topological order. Keep its context and commit
                 // work on one thread while the pool prepares independent PoW checks.
                 if Self::is_ordered_header_batch(&batch) {
@@ -266,24 +323,29 @@ impl HeaderProcessor {
     }
 
     fn process_header_batch(self: &Arc<Self>, batch: Vec<BlockProcessingMessage>) {
-        let groups = batch.into_iter().chunks(4);
+        let groups = batch.into_iter().chunks(8);
         let mut prepared = Vec::new();
         for group in &groups {
             let messages: Vec<_> = group.collect();
             let (sender, receiver) = crossbeam_channel::bounded(1);
             let processor = self.clone();
             self.thread_pool.spawn_fifo(move || {
+                let mut to_prefetch = smallvec::SmallVec::<[Hash; 8]>::new();
                 let group: Vec<_> = messages
                     .into_iter()
                     .map(|msg| {
                         let BlockProcessingMessage::Process(task, block_result, virtual_result) = msg else { unreachable!() };
                         let pow = processor.prepare_header_pow(&task.block().header);
                         if pow.as_ref().is_some_and(|pow| pow.meets_target || processor.skip_proof_of_work) {
-                            processor.reachability_store.read().prefetch_empty_sets(task.block().hash());
+                            to_prefetch.push(task.block().hash());
                         }
                         (task, block_result, virtual_result, pow)
                     })
                     .collect();
+                to_prefetch.sort_unstable();
+                if !to_prefetch.is_empty() {
+                    processor.reachability_store.read().prefetch_empty_sets(&to_prefetch);
+                }
                 let _ = sender.send(group);
             });
             prepared.push(receiver);
@@ -291,24 +353,62 @@ impl HeaderProcessor {
 
         let mut prune_guard = None;
         let mut batch_context = HeaderBatchContext::default();
+        let mut pending = Vec::new();
+        let mut responses = Vec::new();
         for group in prepared {
             let messages = match group.try_recv() {
                 Ok(messages) => messages,
                 Err(crossbeam_channel::TryRecvError::Empty) => {
                     // A queued pool task may itself be waiting for a pruning writer. Release
                     // the read lock before waiting for PoW, and discard state tied to that lock.
+                    self.flush_headers(&mut pending, &mut responses);
                     drop(prune_guard.take());
                     batch_context = HeaderBatchContext::default();
                     group.recv().unwrap()
                 }
                 Err(crossbeam_channel::TryRecvError::Disconnected) => panic!("header preparation worker exited"),
             };
-            prune_guard.get_or_insert_with(|| self.pruning_lock.blocking_read());
-            for (task, block_result, virtual_result, pow) in messages {
-                let res = self.process_locked_header(&task, pow, Some(&mut batch_context));
-                let _ = block_result.send(res.clone());
-                let _ = virtual_result.send(res);
+            if prune_guard.is_none() {
+                prune_guard = Some(self.lock_header_view());
+                let stores = [
+                    Arc::as_ptr(&self.headers_store).addr(),
+                    Arc::as_ptr(&self.ghostdag_store).addr(),
+                    Arc::as_ptr(&self.daa_excluded_store).addr(),
+                    Arc::as_ptr(&self.depth_store).addr(),
+                    self.relations_store.data_ptr().addr(),
+                    self.statuses_store.data_ptr().addr(),
+                    self.reachability_store.data_ptr().addr(),
+                ];
+                header_staging::start(
+                    stores,
+                    Arc::as_ptr(&self.block_window_cache_for_difficulty).addr(),
+                    Arc::as_ptr(&self.block_window_cache_for_past_median_time).addr(),
+                );
             }
+            for (task, block_result, virtual_result, pow) in messages {
+                let res = self.process_locked_header(&task, pow, Some((&mut batch_context, &mut pending)));
+                responses.push((block_result, virtual_result, res));
+            }
+        }
+        self.flush_headers(&mut pending, &mut responses);
+    }
+
+    fn flush_headers(
+        &self,
+        contexts: &mut Vec<HeaderProcessingContext>,
+        responses: &mut Vec<(BlockResultSender, BlockResultSender, BlockProcessResult<BlockStatus>)>,
+    ) {
+        let staged = header_staging::finish();
+        if !contexts.is_empty() || staged.as_ref().is_some_and(|w| !w.invalid.is_empty()) {
+            self.commit_headers(contexts, staged);
+            let parents = contexts.iter().map(|ctx| ctx.header.direct_parents().len() as u64).sum();
+            self.counters.dep_counts.fetch_add(parents, Ordering::Relaxed);
+            self.counters.header_counts.fetch_add(contexts.len() as u64, Ordering::Relaxed);
+            contexts.clear();
+        }
+        for (block_result, virtual_result, res) in responses.drain(..) {
+            let _ = block_result.send(res.clone());
+            let _ = virtual_result.send(res);
         }
     }
 
@@ -388,8 +488,16 @@ impl HeaderProcessor {
         self.thread_pool.spawn_fifo(move || processor.queue_block(task_id, pow));
     }
 
+    /// Callers may already hold a consensus-session read guard when they import a
+    /// proof. Acquire the pruning session first. The import side never reacquires it.
+    fn lock_header_view(&self) -> (RwLockReadGuard<'_, ()>, SessionReadGuard<'_>) {
+        let prune_guard = self.pruning_lock.blocking_read();
+        let import_guard = self.proof_import_lock.read();
+        (import_guard, prune_guard)
+    }
+
     fn process_header(&self, task: &BlockTask, pow: Option<HeaderPow>) -> BlockProcessResult<BlockStatus> {
-        let _prune_guard = self.pruning_lock.blocking_read();
+        let _guards = self.lock_header_view();
         self.process_locked_header(task, pow, None)
     }
 
@@ -397,7 +505,7 @@ impl HeaderProcessor {
         &self,
         task: &BlockTask,
         pow: Option<HeaderPow>,
-        mut batch: Option<&mut HeaderBatchContext>,
+        mut batch: Option<(&mut HeaderBatchContext, &mut Vec<HeaderProcessingContext>)>,
     ) -> BlockProcessResult<BlockStatus> {
         let header = &task.block().header;
         let status_option = self.statuses_store.read().get(header.hash).optional().unwrap();
@@ -417,7 +525,7 @@ impl HeaderProcessor {
         // Validate the header depending on task type
         match task {
             BlockTask::Ordinary { .. } => {
-                let reused = batch.as_deref().and_then(|b| b.sibling.as_ref()).filter(|ctx| {
+                let reused = batch.as_ref().and_then(|(b, _)| b.sibling.as_ref()).filter(|ctx| {
                     let previous = &ctx.header;
                     previous.parents_by_level == header.parents_by_level
                         && previous.blue_score == header.blue_score
@@ -436,16 +544,19 @@ impl HeaderProcessor {
                     self.counters.mergeset_counts.fetch_add(ctx.ghostdag_data().mergeset_size() as u64, Ordering::Relaxed);
                     HeaderProcessingContext { hash: header.hash, header: header.clone(), block_level, ..ctx.clone() }
                 } else {
-                    let ctx = self.validate_header(header, block_level, batch.as_deref())?;
-                    if let Some(batch) = batch.as_mut() {
+                    let ctx = self.validate_header(header, block_level, batch.as_ref().map(|(b, _)| &**b))?;
+                    if let Some((batch, _)) = batch.as_mut() {
                         batch.sibling = Some(ctx.clone());
                     }
                     ctx
                 };
-                if let Some(batch) = batch {
+                if let Some((batch, pending)) = batch {
                     batch.insert(ctx.hash, &ctx.known_direct_parents);
+                    self.stage_header(&ctx);
+                    pending.push(ctx);
+                    return Ok(StatusHeaderOnly);
                 }
-                self.commit_header(ctx, header);
+                self.commit_headers(&mut [ctx], None);
             }
             BlockTask::Trusted { .. } => {
                 let ctx = self.validate_trusted_header(header, block_level)?;
@@ -486,7 +597,9 @@ impl HeaderProcessor {
         self.pre_pow_validation(&mut ctx, header)?;
 
         if let Err(e) = self.post_pow_validation(&mut ctx, header) {
-            self.statuses_store.write().set(ctx.hash, StatusInvalid).unwrap();
+            if !header_staging::invalidate(ctx.hash) {
+                self.statuses_store.write().set(ctx.hash, StatusInvalid).unwrap();
+            }
             return Err(e);
         }
 
@@ -541,75 +654,114 @@ impl HeaderProcessor {
         ctx.ghostdag_data = Some(ghostdag_data);
     }
 
-    fn commit_header(&self, ctx: HeaderProcessingContext, header: &Header) {
-        let ghostdag_data = ctx.ghostdag_data.as_ref().unwrap();
-
-        // Create a DB batch writer
-        let mut batch = WriteBatch::default();
-
-        //
-        // Append-only stores: these require no lock and hence done first in order to reduce locking time
-        //
-        self.ghostdag_store.insert_batch(&mut batch, ctx.hash, ghostdag_data).unwrap();
-
-        if let Some(window) = ctx.block_window_for_difficulty {
-            self.block_window_cache_for_difficulty.insert(ctx.hash, window);
+    fn stage_header(&self, ctx: &HeaderProcessingContext) {
+        header_staging::update_reachability(|changes, previous_tip| {
+            let mut store = StagingReachabilityStore::with_changes(self.reachability_store.upgradable_read(), changes);
+            let mut tip = previous_tip.unwrap_or_else(|| self.headers_selected_tip_store.read().get().unwrap());
+            Self::stage_reachability(ctx, &mut store, &mut tip);
+            (store.into_changes(), Some(tip))
+        });
+        let mut parents = ctx.known_direct_parents.clone();
+        if parents.iter().enumerate().any(|(i, parent)| parents[..i].contains(parent)) {
+            parents = Arc::new(parents.iter().copied().unique().collect());
         }
-        if let Some(window) = ctx.block_window_for_past_median_time {
-            self.block_window_cache_for_past_median_time.insert(ctx.hash, window);
+        header_staging::insert(
+            ctx.hash,
+            StagedHeader {
+                header: HeaderWithBlockLevel { header: ctx.header.clone(), block_level: ctx.block_level },
+                ghostdag: ctx.ghostdag_data().clone(),
+                parents,
+                non_daa: Arc::new(ctx.mergeset_non_daa.as_ref().unwrap().clone()),
+                depth: ctx.merge_depth_root.unwrap(),
+                finality: ctx.finality_point.unwrap(),
+                difficulty_window: ctx.block_window_for_difficulty.clone(),
+                median_window: ctx.block_window_for_past_median_time.clone(),
+            },
+        );
+    }
+
+    fn stage_reachability(ctx: &HeaderProcessingContext, staging: &mut StagingReachabilityStore<'_>, tip: &mut SortableBlock) {
+        let gd = ctx.ghostdag_data();
+        reachability::add_block(staging, ctx.hash, gd.selected_parent, &mut gd.unordered_mergeset_without_selected_parent()).unwrap();
+        let candidate = SortableBlock::new(ctx.hash, ctx.header.blue_work);
+        if candidate > *tip && reachability::is_chain_ancestor_of(staging, ctx.pruning_point, ctx.hash).unwrap() {
+            reachability::hint_virtual_selected_parent(staging, ctx.hash).unwrap();
+            *tip = candidate;
+        }
+    }
+
+    fn commit_headers(&self, contexts: &mut [HeaderProcessingContext], staged: Option<HeaderWrites>) {
+        let ordered = staged.is_some();
+        let mut batch = WriteBatch::with_capacity_bytes(1024 * contexts.len());
+
+        // Publish append-only data first. Each hash is unique in this group.
+        for ctx in &mut *contexts {
+            // insert_batch checks both the current and legacy header tables. An ordinary
+            // block with no status and no stored header has no derived rows: ordinary
+            // writes are atomic and proof import always stores the header before its rows.
+            self.headers_store.insert_batch(&mut batch, ctx.hash, ctx.header.clone(), ctx.block_level).unwrap();
+            let gd = ctx.ghostdag_data.as_ref().unwrap();
+            let non_daa = Arc::new(ctx.mergeset_non_daa.take().unwrap());
+            let depth = ctx.merge_depth_root.unwrap();
+            let finality = ctx.finality_point.unwrap();
+            if ordered && ctx.hash != ORIGIN {
+                self.ghostdag_store.update_batch(&mut batch, ctx.hash, gd).unwrap();
+                self.daa_excluded_store.set_batch(&mut batch, ctx.hash, non_daa).unwrap();
+                self.depth_store.set_batch(&mut batch, ctx.hash, depth, finality).unwrap();
+            } else {
+                self.ghostdag_store.insert_batch(&mut batch, ctx.hash, gd).unwrap();
+                self.daa_excluded_store.insert_batch(&mut batch, ctx.hash, non_daa).unwrap();
+                self.depth_store.insert_batch(&mut batch, ctx.hash, depth, finality).unwrap();
+            }
+            if let Some(window) = ctx.block_window_for_difficulty.take() {
+                self.block_window_cache_for_difficulty.insert(ctx.hash, window);
+            }
+            if let Some(window) = ctx.block_window_for_past_median_time.take() {
+                self.block_window_cache_for_past_median_time.insert(ctx.hash, window);
+            }
         }
 
-        self.daa_excluded_store.insert_batch(&mut batch, ctx.hash, Arc::new(ctx.mergeset_non_daa.unwrap())).unwrap();
-        self.headers_store.insert_batch(&mut batch, ctx.hash, ctx.header, ctx.block_level).unwrap();
-        self.depth_store.insert_batch(&mut batch, ctx.hash, ctx.merge_depth_root.unwrap(), ctx.finality_point.unwrap()).unwrap();
-
-        //
-        // Reachability and header chain stores
-        //
-
-        // Create staging reachability store. We use an upgradable read here to avoid concurrent
-        // staging reachability operations. PERF: we assume that reachability processing time << header processing
-        // time, and thus serializing this part will do no harm. However this should be benchmarked. The
-        // alternative is to create a separate ReachabilityProcessor and to manage things more tightly.
-        let mut staging = StagingReachabilityStore::new(self.reachability_store.upgradable_read());
-        let selected_parent = ghostdag_data.selected_parent;
-        let mut reachability_mergeset = ghostdag_data.unordered_mergeset_without_selected_parent();
-        reachability::add_block(&mut staging, ctx.hash, selected_parent, &mut reachability_mergeset).unwrap();
-
-        // Non-append only stores need to use write locks.
-        // Note we need to keep the lock write guards until the batch is written.
+        let HeaderWrites { reachability, selected_tip, invalid } = staged.unwrap_or_default();
+        let mut staging = StagingReachabilityStore::with_changes(self.reachability_store.upgradable_read(), reachability);
         let mut hst_write = self.headers_selected_tip_store.write();
-        let prev_hst = hst_write.get().unwrap();
-        if SortableBlock::new(ctx.hash, header.blue_work) > prev_hst
-            && reachability::is_chain_ancestor_of(&staging, ctx.pruning_point, ctx.hash).unwrap()
-        {
-            // Hint reachability about the new tip.
-            reachability::hint_virtual_selected_parent(&mut staging, ctx.hash).unwrap();
-            hst_write.set_batch(&mut batch, SortableBlock::new(ctx.hash, header.blue_work)).unwrap();
+        let old_tip = hst_write.get().unwrap();
+        let mut tip = selected_tip.unwrap_or_else(|| old_tip.clone());
+        if !ordered {
+            for ctx in &*contexts {
+                Self::stage_reachability(ctx, &mut staging, &mut tip);
+            }
         }
-
-        //
-        // Relations and statuses
-        //
+        if tip != old_tip {
+            hst_write.set_batch(&mut batch, tip).unwrap();
+        }
 
         let mut relations_write = self.relations_store.write();
-        relations_write.insert_batch(&mut batch, ctx.hash, ctx.known_direct_parents.clone()).unwrap();
-
-        // Write reachability relations. These relations are only needed during header pruning
         let mut reachability_relations_write = self.reachability_relations_store.write();
-        reachability_relations_write.insert_batch(&mut batch, ctx.hash, ctx.known_direct_parents).unwrap();
-
-        let statuses_write = self.statuses_store.set_batch(&mut batch, ctx.hash, StatusHeaderOnly).unwrap();
-
-        // Write reachability data. Only at this brief moment the reachability store is locked for reads.
-        // We take special care for this since reachability read queries are used throughout the system frequently.
-        // Note we hold the lock until the batch is written
+        let mut statuses_write = self.statuses_store.write();
+        for ctx in &*contexts {
+            if ordered && ctx.hash != ORIGIN {
+                relations_write
+                    .insert_fresh_with_writer(BatchDbWriter::new(&mut batch), ctx.hash, ctx.known_direct_parents.clone())
+                    .unwrap();
+                reachability_relations_write
+                    .insert_fresh_with_writer(BatchDbWriter::new(&mut batch), ctx.hash, ctx.known_direct_parents.clone())
+                    .unwrap();
+            } else {
+                relations_write.insert_batch(&mut batch, ctx.hash, ctx.known_direct_parents.clone()).unwrap();
+                reachability_relations_write.insert_batch(&mut batch, ctx.hash, ctx.known_direct_parents.clone()).unwrap();
+            }
+            statuses_write.set_batch(&mut batch, ctx.hash, StatusHeaderOnly).unwrap();
+        }
+        for hash in invalid {
+            statuses_write.set_batch(&mut batch, hash, StatusInvalid).unwrap();
+        }
         let reachability_write = staging.commit(&mut batch).unwrap();
+        if ordered {
+            self.db.write(order_header_writes(batch)).unwrap();
+        } else {
+            self.db.write(batch).unwrap();
+        }
 
-        // Flush the batch to the DB
-        self.db.write(batch).unwrap();
-
-        // Calling the drops explicitly after the batch is written in order to avoid possible errors.
         drop(reachability_write);
         drop(statuses_write);
         drop(reachability_relations_write);
@@ -666,7 +818,7 @@ impl HeaderProcessor {
         ctx.merge_depth_root = Some(ORIGIN);
         ctx.finality_point = Some(ORIGIN);
 
-        self.commit_header(ctx, &genesis_header);
+        self.commit_headers(&mut [ctx], None);
     }
 
     pub fn init(&self) {
@@ -707,6 +859,98 @@ mod tests {
         assert_eq!(batch.is_ancestor(c, c), Some(true));
         assert_eq!(batch.is_ancestor(outside, d), None);
         assert_eq!(batch.is_ancestor(d, outside), None);
+    }
+
+    #[test]
+    fn proof_import_waits_for_headers_with_a_session_reader_and_pruning_writer() {
+        use crate::{config::ConfigBuilder, consensus::test_consensus::TestConsensus, params::SIMNET_PARAMS};
+        use kaspa_consensus_core::{api::ConsensusApi, errors::pruning::PruningImportError, header::Header};
+        use std::{
+            sync::{Arc, mpsc},
+            thread,
+            time::Duration,
+        };
+
+        let config = ConfigBuilder::new(SIMNET_PARAMS).build();
+        let tc = TestConsensus::new(&config);
+        let consensus = tc.consensus_clone();
+        let session = consensus.session_lock();
+        let headers = consensus.header_processor.lock_header_view();
+        let header = Arc::new(Header::from(&config.genesis));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (enter_tx, enter_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let importing_consensus = consensus.clone();
+        let import = thread::spawn(move || {
+            let _session = session.blocking_read();
+            ready_tx.send(()).unwrap();
+            enter_rx.recv().unwrap();
+            // This error is returned immediately after acquiring the import lock.
+            let result = importing_consensus.import_pruning_points(vec![header.clone(), header]);
+            done_tx.send(matches!(result, Err(PruningImportError::DuplicatedPastPruningPoints(1)))).unwrap();
+        });
+        ready_rx.recv().unwrap();
+        let session = consensus.session_lock();
+        let (writer_tx, writer_rx) = mpsc::channel();
+        let pruning = thread::spawn(move || {
+            writer_tx.send(()).unwrap();
+            let _writer = session.blocking_write();
+        });
+        writer_rx.recv().unwrap();
+        enter_tx.send(()).unwrap();
+        assert!(matches!(done_rx.recv_timeout(Duration::from_millis(25)), Err(mpsc::RecvTimeoutError::Timeout)));
+        drop(headers);
+        assert!(done_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        import.join().unwrap();
+        pruning.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dependent_header_batch_matches_individual_durable_reachability() {
+        use crate::{
+            config::ConfigBuilder, consensus::test_consensus::TestConsensus, model::stores::reachability::ReachabilityStoreReader,
+            params::SIMNET_PARAMS,
+        };
+        use kaspa_consensus_core::{api::ConsensusApi, block::Block, blockstatus::BlockStatus::StatusHeaderOnly};
+        use kaspa_database::prelude::CachePolicy;
+
+        let config = ConfigBuilder::new(SIMNET_PARAMS).build();
+        let reference = TestConsensus::new(&config);
+        let handles = reference.init();
+        let candidate = TestConsensus::new(&config);
+        let mut futures = Vec::new();
+        let mut previous = [config.genesis.hash; 3];
+        let mut hashes = vec![config.genesis.hash];
+        // Alternate fork/partial-merge rows. Every child after the first row needs
+        // data from two headers in the same batch; their pasts overlap without being equal.
+        for row in 0..96 {
+            let mut next = previous;
+            for i in 0..3 {
+                let hash = Hash::from((row * 3 + i + 1) as u64);
+                let parents = if row == 0 { vec![config.genesis.hash] } else { vec![previous[i], previous[(i + 1) % 3]] };
+                let block = Block::from_header(reference.build_header_with_parents(hash, parents));
+                assert!(matches!(reference.validate_and_insert_block(block.clone()).block_task.await, Ok(StatusHeaderOnly)));
+                futures.push(candidate.validate_and_insert_block(block));
+                hashes.push(hash);
+                next[i] = hash;
+            }
+            previous = next;
+        }
+        let candidate_handles = candidate.init();
+        for f in futures {
+            assert!(matches!(f.block_task.await, Ok(StatusHeaderOnly)));
+            assert!(matches!(f.virtual_state_task.await, Ok(StatusHeaderOnly)));
+        }
+        let expected = reference.reachability_store().read().clone_with_new_cache(CachePolicy::Empty, CachePolicy::Empty);
+        let actual = candidate.reachability_store().read().clone_with_new_cache(CachePolicy::Empty, CachePolicy::Empty);
+        for hash in hashes {
+            assert_eq!(expected.get_interval(hash).unwrap(), actual.get_interval(hash).unwrap());
+            assert_eq!(expected.get_parent(hash).unwrap(), actual.get_parent(hash).unwrap());
+            assert_eq!(expected.get_children(hash).unwrap(), actual.get_children(hash).unwrap());
+            assert_eq!(expected.get_future_covering_set(hash).unwrap(), actual.get_future_covering_set(hash).unwrap());
+        }
+        reference.shutdown(handles);
+        candidate.shutdown(candidate_handles);
     }
 
     #[tokio::test]

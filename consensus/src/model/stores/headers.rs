@@ -130,6 +130,9 @@ impl DbHeadersStore {
     }
 
     pub fn has(&self, hash: Hash) -> StoreResult<bool> {
+        if super::header_staging::read(self, hash, |_| ()).is_some() {
+            return Ok(true);
+        }
         self.headers_access.has_with_fallback(self.fallback_prefix.as_ref(), hash)
     }
 
@@ -156,6 +159,9 @@ impl DbHeadersStore {
 
 impl HeaderStoreReader for DbHeadersStore {
     fn get_daa_score(&self, hash: Hash) -> Result<u64, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.header.header.daa_score) {
+            return Ok(v);
+        }
         if let Some(header_with_block_level) = self.headers_access.read_from_cache(hash) {
             return Ok(header_with_block_level.header.daa_score);
         }
@@ -163,6 +169,9 @@ impl HeaderStoreReader for DbHeadersStore {
     }
 
     fn get_blue_score(&self, hash: Hash) -> Result<u64, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.header.header.blue_score) {
+            return Ok(v);
+        }
         if let Some(header_with_block_level) = self.headers_access.read_from_cache(hash) {
             return Ok(header_with_block_level.header.blue_score);
         }
@@ -170,6 +179,9 @@ impl HeaderStoreReader for DbHeadersStore {
     }
 
     fn get_timestamp(&self, hash: Hash) -> Result<u64, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.header.header.timestamp) {
+            return Ok(v);
+        }
         if let Some(header_with_block_level) = self.headers_access.read_from_cache(hash) {
             return Ok(header_with_block_level.header.timestamp);
         }
@@ -177,6 +189,9 @@ impl HeaderStoreReader for DbHeadersStore {
     }
 
     fn get_bits(&self, hash: Hash) -> Result<u32, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.header.header.bits) {
+            return Ok(v);
+        }
         if let Some(header_with_block_level) = self.headers_access.read_from_cache(hash) {
             return Ok(header_with_block_level.header.bits);
         }
@@ -184,14 +199,23 @@ impl HeaderStoreReader for DbHeadersStore {
     }
 
     fn get_header(&self, hash: Hash) -> Result<Arc<Header>, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.header.header.clone()) {
+            return Ok(v);
+        }
         Ok(self.headers_access.read_with_fallback::<HeaderWithBlockLevel2>(self.fallback_prefix.as_ref(), hash)?.header)
     }
 
     fn get_header_with_block_level(&self, hash: Hash) -> Result<HeaderWithBlockLevel, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.header.clone()) {
+            return Ok(v);
+        }
         self.headers_access.read_with_fallback::<HeaderWithBlockLevel2>(self.fallback_prefix.as_ref(), hash)
     }
 
     fn get_compact_header_data(&self, hash: Hash) -> Result<CompactHeaderData, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.header.header.as_ref().into()) {
+            return Ok(v);
+        }
         if let Some(header_with_block_level) = self.headers_access.read_from_cache(hash) {
             return Ok(header_with_block_level.header.as_ref().into());
         }
@@ -220,5 +244,30 @@ impl HeaderStore for DbHeadersStore {
         self.headers_access.delete(BatchDbWriter::new(&mut batch), hash)?;
         self.db.write(batch)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaspa_consensus_core::config::genesis::SIMNET_GENESIS;
+    use kaspa_database::{
+        create_temp_db,
+        prelude::{ConnBuilder, DbKey},
+    };
+
+    #[test]
+    fn checked_insert_refuses_a_legacy_header_without_a_status() {
+        let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let store = DbHeadersStore::new(db.clone(), CachePolicy::Empty, CachePolicy::Empty);
+        let header = Arc::new(Header::from(&SIMNET_GENESIS));
+        let key = DbKey::new(DatabaseStorePrefixes::Headers.as_ref(), header.hash);
+        // The guard checks row presence, so it need not decode the older value.
+        db.put(key, [0]).unwrap();
+        let mut batch = WriteBatch::default();
+        assert!(
+            matches!(store.insert_batch(&mut batch, header.hash, header.clone(), 0), Err(StoreError::HashAlreadyExists(h)) if h == header.hash)
+        );
+        assert!(batch.is_empty());
     }
 }

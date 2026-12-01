@@ -62,8 +62,20 @@ impl DbUtxoDiffsStore {
         if self.access.has(hash)? {
             return Err(StoreError::HashAlreadyExists(hash));
         }
-        self.access.write(BatchDbWriter::new(batch), hash, utxo_diff)?;
-        Ok(())
+        self.set_batch(batch, hash, utxo_diff)
+    }
+
+    pub(crate) fn set_batch(&self, batch: &mut WriteBatch, hash: Hash, utxo_diff: Arc<UtxoDiff>) -> Result<(), StoreError> {
+        self.access.write(BatchDbWriter::new(batch), hash, utxo_diff)
+    }
+
+    pub(crate) fn set_prepared_batch(
+        &self,
+        batch: &mut WriteBatch,
+        hash: Hash,
+        diff: kaspa_database::prelude::PreparedValue<Arc<UtxoDiff>>,
+    ) -> Result<(), StoreError> {
+        self.access.write_prepared(BatchDbWriter::new(batch), hash, diff)
     }
 
     pub fn delete_batch(&self, batch: &mut WriteBatch, hash: Hash) -> Result<(), StoreError> {

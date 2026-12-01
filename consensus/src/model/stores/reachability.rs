@@ -146,9 +146,11 @@ impl DbReachabilitySet {
         self.access.delete_bucket(writer, hash)
     }
 
-    fn cache_if_empty(&self, hash: Hash) {
-        if !self.cache.contains_key(&hash) && self.access.bucket_iterator(hash).next().is_none() {
-            self.cache.insert(hash, BlockHashes::default());
+    fn cache_empty_buckets(&self, hashes: &[Hash]) {
+        let mut uncached = hashes.iter().copied().filter(|hash| !self.cache.contains_key(hash)).peekable();
+        if uncached.peek().is_some() {
+            // A probe is only a cache hint. Normal reads still propagate storage errors.
+            let _ = self.access.visit_empty_buckets(uncached, |hash| self.cache.insert(hash, BlockHashes::default()));
         }
     }
 
@@ -225,9 +227,9 @@ impl DbReachabilityStore {
 
     /// Preload empty sets before a batch of headers becomes ready. A real prefix read keeps
     /// old or previously populated buckets authoritative, including after database reopen.
-    pub(crate) fn prefetch_empty_sets(&self, hash: Hash) {
-        self.children_access.cache_if_empty(hash);
-        self.fcs_access.cache_if_empty(hash);
+    pub(crate) fn prefetch_empty_sets(&self, hashes: &[Hash]) {
+        self.children_access.cache_empty_buckets(hashes);
+        self.fcs_access.cache_empty_buckets(hashes);
     }
 
     pub fn clone_with_new_cache(&self, cache_policy: CachePolicy, sets_cache_policy: CachePolicy) -> Self {
@@ -304,6 +306,9 @@ impl ReachabilityStore for DbReachabilityStore {
     }
 
     fn get_height(&self, hash: Hash) -> Result<u64, StoreError> {
+        if let Some(v) = super::header_staging::with_reachability(self, |w| w.staging_writes.get(&hash).map(|d| d.height)) {
+            return Ok(v);
+        }
         Ok(self.access.read(hash)?.height)
     }
 
@@ -312,29 +317,47 @@ impl ReachabilityStore for DbReachabilityStore {
     }
 
     fn get_reindex_root(&self) -> Result<Hash, StoreError> {
+        if let Some(v) = super::header_staging::with_reachability(self, |w| w.staging_reindex_root) {
+            return Ok(v);
+        }
         self.reindex_root.read()
     }
 }
 
 impl ReachabilityStoreReader for DbReachabilityStore {
     fn has(&self, hash: Hash) -> Result<bool, StoreError> {
+        if let Some(v) = super::header_staging::with_reachability(self, |w| w.staging_writes.contains_key(&hash).then_some(true)) {
+            return Ok(v);
+        }
         self.access.has(hash)
     }
 
     fn get_interval(&self, hash: Hash) -> Result<Interval, StoreError> {
+        if let Some(v) = super::header_staging::with_reachability(self, |w| w.staging_writes.get(&hash).map(|d| d.interval)) {
+            return Ok(v);
+        }
         Ok(self.access.read(hash)?.interval)
     }
 
     fn get_parent(&self, hash: Hash) -> Result<Hash, StoreError> {
+        if let Some(v) = super::header_staging::with_reachability(self, |w| w.staging_writes.get(&hash).map(|d| d.parent)) {
+            return Ok(v);
+        }
         Ok(self.access.read(hash)?.parent)
     }
 
     fn get_children(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
+        if let Some(v) = super::header_staging::with_reachability(self, |w| w.staging_children.get(&hash).map(|d| d.set.clone())) {
+            return Ok(v);
+        }
         // Cached reachability sets are assumed to be ordered by interval in order to allow binary search over them
         self.children_access.read(hash, |&h| self.access.read(h).unwrap().interval)
     }
 
     fn get_future_covering_set(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
+        if let Some(v) = super::header_staging::with_reachability(self, |w| w.staging_fcs.get(&hash).map(|d| d.set.clone())) {
+            return Ok(v);
+        }
         // Cached reachability sets are assumed to be ordered by interval in order to allow binary search over them
         self.fcs_access.read(hash, |&h| self.access.read(h).unwrap().interval)
     }
@@ -392,8 +415,8 @@ impl StagingSetEntry {
     }
 }
 
-pub struct StagingReachabilityStore<'a> {
-    store_read: RwLockUpgradableReadGuard<'a, DbReachabilityStore>,
+#[derive(Default)]
+pub(crate) struct ReachabilityChanges {
     staging_writes: BlockHashMap<ReachabilityData>,
     staging_children: BlockHashMap<StagingSetEntry>,
     staging_fcs: BlockHashMap<StagingSetEntry>,
@@ -401,50 +424,54 @@ pub struct StagingReachabilityStore<'a> {
     staging_reindex_root: Option<Hash>,
 }
 
+pub struct StagingReachabilityStore<'a> {
+    store_read: RwLockUpgradableReadGuard<'a, DbReachabilityStore>,
+    changes: ReachabilityChanges,
+}
+
 impl<'a> StagingReachabilityStore<'a> {
     pub fn new(store_read: RwLockUpgradableReadGuard<'a, DbReachabilityStore>) -> Self {
-        Self {
-            store_read,
-            staging_writes: Default::default(),
-            staging_children: Default::default(),
-            staging_fcs: Default::default(),
-            staging_deletions: Default::default(),
-            staging_reindex_root: None,
-        }
+        Self::with_changes(store_read, Default::default())
+    }
+    pub(crate) fn with_changes(store_read: RwLockUpgradableReadGuard<'a, DbReachabilityStore>, changes: ReachabilityChanges) -> Self {
+        Self { store_read, changes }
+    }
+    pub(crate) fn into_changes(self) -> ReachabilityChanges {
+        self.changes
     }
 
     pub fn commit(self, batch: &mut WriteBatch) -> Result<RwLockWriteGuard<'a, DbReachabilityStore>, StoreError> {
         let mut store_write = RwLockUpgradableReadGuard::upgrade(self.store_read);
         let mut writer = BatchDbWriter::new(batch);
 
-        for (k, v) in self.staging_writes {
+        for (k, v) in self.changes.staging_writes {
             store_write.access.write(&mut writer, k, v)?
         }
 
-        for (k, v) in self.staging_children {
+        for (k, v) in self.changes.staging_children {
             store_write.children_access.commit_staging_entry(&mut writer, k, v)?;
         }
 
-        for (k, v) in self.staging_fcs {
+        for (k, v) in self.changes.staging_fcs {
             store_write.fcs_access.commit_staging_entry(&mut writer, k, v)?;
         }
 
         // Deletions always come after mutations
-        store_write.access.delete_many(&mut writer, &mut self.staging_deletions.iter().copied())?;
+        store_write.access.delete_many(&mut writer, &mut self.changes.staging_deletions.iter().copied())?;
 
-        for fully_deleted in self.staging_deletions {
+        for fully_deleted in self.changes.staging_deletions {
             store_write.children_access.delete(&mut writer, fully_deleted)?;
             store_write.fcs_access.delete(&mut writer, fully_deleted)?;
         }
 
-        if let Some(root) = self.staging_reindex_root {
+        if let Some(root) = self.changes.staging_reindex_root {
             store_write.reindex_root.write(&mut writer, &root)?;
         }
         Ok(store_write)
     }
 
     fn check_not_in_deletions(&self, hash: Hash) -> Result<(), StoreError> {
-        if self.staging_deletions.contains(&hash) {
+        if self.changes.staging_deletions.contains(&hash) {
             Err(StoreError::KeyNotFound(DbKey::new(DatabaseStorePrefixes::Reachability.as_ref(), hash)))
         } else {
             Ok(())
@@ -466,7 +493,7 @@ impl ReachabilityStore for StagingReachabilityStore<'_> {
         if self.store_read.has(hash)? {
             return Err(StoreError::HashAlreadyExists(hash));
         }
-        if let Vacant(e) = self.staging_writes.entry(hash) {
+        if let Vacant(e) = self.changes.staging_writes.entry(hash) {
             e.insert(ReachabilityData::new(parent, interval, height));
             Ok(())
         } else {
@@ -475,20 +502,20 @@ impl ReachabilityStore for StagingReachabilityStore<'_> {
     }
 
     fn set_interval(&mut self, hash: Hash, interval: Interval) -> Result<(), StoreError> {
-        if let Some(data) = self.staging_writes.get_mut(&hash) {
+        if let Some(data) = self.changes.staging_writes.get_mut(&hash) {
             data.interval = interval;
             return Ok(());
         }
 
         let mut data = self.store_read.access.read(hash)?;
         data.interval = interval;
-        self.staging_writes.insert(hash, data);
+        self.changes.staging_writes.insert(hash, data);
 
         Ok(())
     }
 
     fn append_child(&mut self, hash: Hash, child: Hash) -> Result<(), StoreError> {
-        match self.staging_children.entry(hash) {
+        match self.changes.staging_children.entry(hash) {
             Occupied(mut e) => {
                 e.get_mut().append(child);
             }
@@ -503,7 +530,7 @@ impl ReachabilityStore for StagingReachabilityStore<'_> {
     }
 
     fn insert_future_covering_item(&mut self, hash: Hash, fci: Hash, insertion_index: usize) -> Result<(), StoreError> {
-        match self.staging_fcs.entry(hash) {
+        match self.changes.staging_fcs.entry(hash) {
             Occupied(mut e) => {
                 e.get_mut().insert(fci, insertion_index);
             }
@@ -518,14 +545,14 @@ impl ReachabilityStore for StagingReachabilityStore<'_> {
     }
 
     fn set_parent(&mut self, hash: Hash, new_parent: Hash) -> Result<(), StoreError> {
-        if let Some(data) = self.staging_writes.get_mut(&hash) {
+        if let Some(data) = self.changes.staging_writes.get_mut(&hash) {
             data.parent = new_parent;
             return Ok(());
         }
 
         let mut data = self.store_read.access.read(hash)?;
         data.parent = new_parent;
-        self.staging_writes.insert(hash, data);
+        self.changes.staging_writes.insert(hash, data);
 
         Ok(())
     }
@@ -537,7 +564,7 @@ impl ReachabilityStore for StagingReachabilityStore<'_> {
         replaced_index: usize,
         replace_with: &[Hash],
     ) -> Result<(), StoreError> {
-        match self.staging_children.entry(hash) {
+        match self.changes.staging_children.entry(hash) {
             Occupied(mut e) => {
                 e.get_mut().replace(replaced_hash, replaced_index, replace_with);
             }
@@ -558,7 +585,7 @@ impl ReachabilityStore for StagingReachabilityStore<'_> {
         replaced_index: usize,
         replace_with: &[Hash],
     ) -> Result<(), StoreError> {
-        match self.staging_fcs.entry(hash) {
+        match self.changes.staging_fcs.entry(hash) {
             Occupied(mut e) => {
                 e.get_mut().replace(replaced_hash, replaced_index, replace_with);
             }
@@ -573,37 +600,41 @@ impl ReachabilityStore for StagingReachabilityStore<'_> {
     }
 
     fn delete(&mut self, hash: Hash) -> Result<(), StoreError> {
-        self.staging_writes.remove(&hash);
-        self.staging_deletions.insert(hash);
+        self.changes.staging_writes.remove(&hash);
+        self.changes.staging_deletions.insert(hash);
         Ok(())
     }
 
     fn get_height(&self, hash: Hash) -> Result<u64, StoreError> {
         self.check_not_in_deletions(hash)?;
-        if let Some(data) = self.staging_writes.get(&hash) { Ok(data.height) } else { Ok(self.store_read.access.read(hash)?.height) }
+        if let Some(data) = self.changes.staging_writes.get(&hash) {
+            Ok(data.height)
+        } else {
+            Ok(self.store_read.access.read(hash)?.height)
+        }
     }
 
     fn set_reindex_root(&mut self, root: Hash) -> Result<(), StoreError> {
-        self.staging_reindex_root = Some(root);
+        self.changes.staging_reindex_root = Some(root);
         Ok(())
     }
 
     fn get_reindex_root(&self) -> Result<Hash, StoreError> {
-        if let Some(root) = self.staging_reindex_root { Ok(root) } else { Ok(self.store_read.get_reindex_root()?) }
+        if let Some(root) = self.changes.staging_reindex_root { Ok(root) } else { Ok(self.store_read.get_reindex_root()?) }
     }
 }
 
 impl ReachabilityStoreReader for StagingReachabilityStore<'_> {
     fn has(&self, hash: Hash) -> Result<bool, StoreError> {
-        if self.staging_deletions.contains(&hash) {
+        if self.changes.staging_deletions.contains(&hash) {
             return Ok(false);
         }
-        Ok(self.staging_writes.contains_key(&hash) || self.store_read.access.has(hash)?)
+        Ok(self.changes.staging_writes.contains_key(&hash) || self.store_read.access.has(hash)?)
     }
 
     fn get_interval(&self, hash: Hash) -> Result<Interval, StoreError> {
         self.check_not_in_deletions(hash)?;
-        if let Some(data) = self.staging_writes.get(&hash) {
+        if let Some(data) = self.changes.staging_writes.get(&hash) {
             Ok(data.interval)
         } else {
             Ok(self.store_read.access.read(hash)?.interval)
@@ -612,13 +643,17 @@ impl ReachabilityStoreReader for StagingReachabilityStore<'_> {
 
     fn get_parent(&self, hash: Hash) -> Result<Hash, StoreError> {
         self.check_not_in_deletions(hash)?;
-        if let Some(data) = self.staging_writes.get(&hash) { Ok(data.parent) } else { Ok(self.store_read.access.read(hash)?.parent) }
+        if let Some(data) = self.changes.staging_writes.get(&hash) {
+            Ok(data.parent)
+        } else {
+            Ok(self.store_read.access.read(hash)?.parent)
+        }
     }
 
     fn get_children(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
         self.check_not_in_deletions(hash)?;
 
-        if let Some(e) = self.staging_children.get(&hash) {
+        if let Some(e) = self.changes.staging_children.get(&hash) {
             Ok(BlockHashes::clone(&e.set))
         } else {
             self.store_read.get_children(hash)
@@ -628,7 +663,7 @@ impl ReachabilityStoreReader for StagingReachabilityStore<'_> {
     fn get_future_covering_set(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
         self.check_not_in_deletions(hash)?;
 
-        if let Some(e) = self.staging_fcs.get(&hash) {
+        if let Some(e) = self.changes.staging_fcs.get(&hash) {
             Ok(BlockHashes::clone(&e.set))
         } else {
             self.store_read.get_future_covering_set(hash)
@@ -643,9 +678,9 @@ impl ReachabilityStoreReader for StagingReachabilityStore<'_> {
             .map(|r| r.unwrap().0)
             .map(|k| <[u8; kaspa_hashes::HASH_SIZE]>::try_from(&k[..]).unwrap())
             .map(Hash::from_bytes)
-            .chain(self.staging_writes.keys().copied())
+            .chain(self.changes.staging_writes.keys().copied())
             .collect::<BlockHashSet>()
-            .difference(&self.staging_deletions)
+            .difference(&self.changes.staging_deletions)
             .count())
     }
 }

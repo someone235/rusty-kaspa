@@ -39,6 +39,10 @@ impl DbDaaStore {
         if self.access.has(hash)? {
             return Err(StoreError::HashAlreadyExists(hash));
         }
+        self.set_batch(batch, hash, mergeset_non_daa)
+    }
+
+    pub(crate) fn set_batch(&self, batch: &mut WriteBatch, hash: Hash, mergeset_non_daa: Arc<BlockHashSet>) -> Result<(), StoreError> {
         self.access.write(BatchDbWriter::new(batch), hash, mergeset_non_daa)?;
         Ok(())
     }
@@ -50,6 +54,9 @@ impl DbDaaStore {
 
 impl DaaStoreReader for DbDaaStore {
     fn get_mergeset_non_daa(&self, hash: Hash) -> Result<Arc<BlockHashSet>, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.non_daa.clone()) {
+            return Ok(v);
+        }
         self.access.read(hash)
     }
 }

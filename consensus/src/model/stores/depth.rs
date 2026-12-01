@@ -56,6 +56,16 @@ impl DbDepthStore {
         if self.access.has(hash)? {
             return Err(StoreError::HashAlreadyExists(hash));
         }
+        self.set_batch(batch, hash, merge_depth_root, finality_point)
+    }
+
+    pub(crate) fn set_batch(
+        &self,
+        batch: &mut WriteBatch,
+        hash: Hash,
+        merge_depth_root: Hash,
+        finality_point: Hash,
+    ) -> Result<(), StoreError> {
         self.access.write(BatchDbWriter::new(batch), hash, BlockDepthInfo { merge_depth_root, finality_point })?;
         Ok(())
     }
@@ -67,10 +77,16 @@ impl DbDepthStore {
 
 impl DepthStoreReader for DbDepthStore {
     fn merge_depth_root(&self, hash: Hash) -> Result<Hash, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.depth) {
+            return Ok(v);
+        }
         Ok(self.access.read(hash)?.merge_depth_root)
     }
 
     fn finality_point(&self, hash: Hash) -> Result<Hash, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.finality) {
+            return Ok(v);
+        }
         Ok(self.access.read(hash)?.finality_point)
     }
 }

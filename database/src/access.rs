@@ -14,6 +14,39 @@ thread_local! {
     static WRITE_BUFFER: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
+/// An immutable DB snapshot that may be serialized before the publishing thread needs it.
+/// Obtaining mutable access discards any prior encoding. Shared references to the snapshot
+/// must refer to immutable data throughout preparation and publication.
+pub struct PreparedValue<T> {
+    data: T,
+    encoded: Option<Vec<u8>>,
+}
+
+impl<T> PreparedValue<T> {
+    pub fn new(data: T) -> Self {
+        Self { data, encoded: None }
+    }
+    pub fn value(&self) -> &T {
+        &self.data
+    }
+    pub fn value_mut(&mut self) -> &mut T {
+        self.encoded = None;
+        &mut self.data
+    }
+    pub fn into_value(self) -> T {
+        self.data
+    }
+}
+
+impl<T: Serialize> PreparedValue<T> {
+    pub fn prepare(&mut self) -> StoreResult<()> {
+        let mut encoded = Vec::new();
+        bincode::serialize_into(&mut encoded, &self.data)?;
+        self.encoded = Some(encoded);
+        Ok(())
+    }
+}
+
 /// A concurrent DB store access with typed caching.
 ///
 /// # Versioned stores
@@ -347,6 +380,19 @@ where
             }
             Ok(())
         })
+    }
+
+    pub fn write_prepared(&self, mut writer: impl DbWriter, key: TKey, data: PreparedValue<TData>) -> StoreResult<()>
+    where
+        TKey: Clone + AsRef<[u8]>,
+        TData: Serialize,
+    {
+        let Some(bytes) = data.encoded else {
+            return self.write(writer, key, data.data);
+        };
+        self.cache.insert(key.clone(), data.data);
+        writer.put(self.build_write_key(key), &bytes)?;
+        Ok(())
     }
 
     pub fn write_many(

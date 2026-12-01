@@ -87,7 +87,7 @@ pub trait RelationsStoreExtensions: RelationsStore + ChildrenStore {
         self.insert_with_writer(BatchDbWriter::new(batch), hash, parents)
     }
 
-    fn insert_with_writer<W>(&mut self, mut writer: W, hash: Hash, mut parents: BlockHashes) -> Result<(), StoreError>
+    fn insert_with_writer<W>(&mut self, writer: W, hash: Hash, parents: BlockHashes) -> Result<(), StoreError>
     where
         W: DbWriter,
     {
@@ -95,9 +95,18 @@ pub trait RelationsStoreExtensions: RelationsStore + ChildrenStore {
             return Err(StoreError::HashAlreadyExists(hash));
         }
 
-        // TODO: remove this filter
-        if parents.len() != parents.iter().copied().block_unique().count() {
-            // Since this is rare/unexpected, avoid the collect unless it happens
+        self.insert_fresh_with_writer(writer, hash, parents)
+    }
+
+    /// The caller has already established that this block has no relations entry.
+    fn insert_fresh_with_writer(&mut self, mut writer: impl DbWriter, hash: Hash, mut parents: BlockHashes) -> Result<(), StoreError> {
+        // Parent lists on the validation path are normally small and distinct.
+        let duplicate = if parents.len() <= 8 {
+            parents.iter().enumerate().any(|(i, p)| parents[..i].contains(p))
+        } else {
+            parents.len() != parents.iter().copied().block_unique().count()
+        };
+        if duplicate {
             parents = BlockHashes::new(parents.iter().copied().block_unique().collect());
         }
 

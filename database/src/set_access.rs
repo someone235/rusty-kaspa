@@ -2,7 +2,7 @@ use crate::{cache::CachePolicy, db::DB, errors::StoreError};
 
 use super::prelude::{Cache, DbKey, DbWriter};
 use parking_lot::{RwLock, RwLockReadGuard};
-use rocksdb::{IterateBounds, IteratorMode, ReadOptions};
+use rocksdb::{IterateBounds, ReadOptions};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::hash_map::RandomState, fmt::Debug, hash::BuildHasher, marker::PhantomData, sync::Arc};
 
@@ -146,44 +146,48 @@ where
         Ok(())
     }
 
-    fn seek_iterator(
-        &self,
-        key: TKey,
-        limit: usize,     // amount to take.
-        skip_first: bool, // skips the first value, (useful in conjunction with the seek-key, as to not re-retrieve).
-    ) -> impl Iterator<Item = Result<Box<[u8]>, StoreError>> + '_
-    where
-        TKey: Clone + AsRef<[u8]>,
-        TData: DeserializeOwned,
-    {
-        let db_key = DbKey::new_with_bucket(&self.prefix, &key, []);
-        let mut read_opts = ReadOptions::default();
-        read_opts.set_iterate_range(rocksdb::PrefixRange(db_key.as_ref()));
-
-        let mut db_iterator = self.db.iterator_opt(IteratorMode::Start, read_opts);
-
-        if skip_first {
-            db_iterator.next();
+    /// Check whether a bucket has a first row without copying or decoding that row.
+    /// Probe several bucket prefixes on a single database snapshot.
+    pub fn visit_empty_buckets(&self, keys: impl Iterator<Item = TKey>, mut visit: impl FnMut(TKey)) -> Result<(), StoreError> {
+        let mut iter = self.db.raw_iterator();
+        for key in keys {
+            let prefix = DbKey::new_with_bucket(&self.prefix, &key, []);
+            iter.seek(&prefix);
+            match iter.key() {
+                Some(row) if row.starts_with(prefix.as_ref()) => {}
+                Some(_) => visit(key),
+                None => {
+                    iter.status()?;
+                    visit(key);
+                }
+            }
         }
-
-        db_iterator.take(limit).map(move |item| match item {
-            Ok((key_bytes, _)) => Ok(key_bytes[db_key.prefix_len()..].into()),
-            Err(err) => Err(err.into()),
-        })
+        Ok(())
     }
 
     pub fn prefix(&self) -> &[u8] {
         &self.prefix
     }
 
-    pub fn bucket_iterator(&self, key: TKey) -> impl Iterator<Item = Result<TData, StoreError>> + '_
-    where
-        TKey: Clone + AsRef<[u8]>,
-        TData: DeserializeOwned,
-    {
-        self.seek_iterator(key, usize::MAX, false).map(|res| match res {
-            Ok(data) => Ok(bincode::deserialize(&data)?),
-            Err(err) => Err(err),
+    pub fn bucket_iterator(&self, key: TKey) -> impl Iterator<Item = Result<TData, StoreError>> + '_ {
+        let prefix = DbKey::new_with_bucket(&self.prefix, &key, []);
+        let mut opts = ReadOptions::default();
+        opts.set_iterate_range(rocksdb::PrefixRange(prefix.as_ref()));
+        let mut iter = self.db.raw_iterator_opt(opts);
+        iter.seek(&prefix);
+        let mut finished = false;
+        std::iter::from_fn(move || {
+            if finished {
+                return None;
+            }
+            if let Some(row) = iter.key() {
+                let item = bincode::deserialize(&row[prefix.prefix_len()..]).map_err(Into::into);
+                iter.next();
+                Some(item)
+            } else {
+                finished = true;
+                iter.status().err().map(|e| Err(e.into()))
+            }
         })
     }
 }

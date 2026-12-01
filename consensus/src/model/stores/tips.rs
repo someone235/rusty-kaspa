@@ -58,6 +58,26 @@ impl DbTipsStore {
         Self::new(Arc::clone(&self.db))
     }
 
+    /// Publish just the net tip changes for an ordered group of bodies in a single DB batch.
+    pub(crate) fn add_tips_batch<'a>(
+        &mut self,
+        batch: &mut WriteBatch,
+        blocks: impl IntoIterator<Item = (Hash, &'a [Hash])>,
+    ) -> StoreResult<()> {
+        let mut added = BlockHashSet::default();
+        let mut removed = BlockHashSet::default();
+        for (block, parents) in blocks {
+            for parent in parents {
+                added.remove(parent);
+                removed.insert(*parent);
+            }
+            removed.remove(&block);
+            added.insert(block);
+        }
+        self.access.update(BatchDbWriter::new(batch), &added.into_iter().collect_vec(), &removed.into_iter().collect_vec())?;
+        Ok(())
+    }
+
     pub fn is_initialized(&self) -> bool {
         self.access.read().optional().unwrap().is_some()
     }

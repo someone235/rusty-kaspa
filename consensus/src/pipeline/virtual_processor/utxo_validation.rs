@@ -31,13 +31,17 @@ use kaspa_consensus_core::{
     hashing,
     header::Header,
     muhash::MuHashExtensions,
-    tx::{MutableTransaction, PopulatedTransaction, Transaction, UtxoEntry, ValidatedTransaction, VerifiableTransaction},
+    tx::{
+        MutableTransaction, PopulatedTransaction, Transaction, TransactionOutpoint, UtxoEntry, ValidatedTransaction,
+        VerifiableTransaction,
+    },
     utxo::{
         utxo_diff::UtxoDiff,
         utxo_view::{UtxoView, UtxoViewComposition},
     },
 };
 use kaspa_core::{info, trace};
+use kaspa_database::prelude::PreparedValue;
 use kaspa_hashes::Hash;
 use kaspa_muhash::MuHash;
 use kaspa_utils::{mem_size::MemSizeEstimator, refs::Refs};
@@ -45,7 +49,7 @@ use kaspa_utils::{mem_size::MemSizeEstimator, refs::Refs};
 use crate::model::services::seq_commit_accessor::SeqCommitAccessor;
 use rayon::prelude::*;
 use smallvec::SmallVec;
-use std::{iter::once, ops::Deref};
+use std::{iter::once, ops::Deref, sync::Arc};
 
 /// Per-lane activity and miner payload data extracted from a mergeset.
 pub(super) struct MergesetSeqData {
@@ -78,10 +82,11 @@ pub(super) struct ParentBlockSeqState {
 pub(super) struct UtxoProcessingContext<'a> {
     pub ghostdag_data: Refs<'a, GhostdagData>,
     pub multiset_hash: MuHash,
-    pub mergeset_diff: UtxoDiff,
+    pub mergeset_diff: PreparedValue<Arc<UtxoDiff>>,
     pub mergeset_acceptance_data: Vec<MergesetBlockAcceptanceData>,
     pub mergeset_rewards: BlockHashMap<BlockRewardData>,
     pub pruning_sample_from_pov: Option<Hash>,
+    prepared_seq_data: Option<MergesetSeqData>,
 }
 
 impl<'a> UtxoProcessingContext<'a> {
@@ -90,11 +95,12 @@ impl<'a> UtxoProcessingContext<'a> {
         Self {
             ghostdag_data,
             multiset_hash: selected_parent_multiset_hash,
-            mergeset_diff: UtxoDiff::default(),
+            mergeset_diff: PreparedValue::new(Arc::default()),
 
             mergeset_rewards: BlockHashMap::with_capacity(mergeset_size),
             mergeset_acceptance_data: Vec::with_capacity(mergeset_size),
             pruning_sample_from_pov: Default::default(),
+            prepared_seq_data: None,
         }
     }
 
@@ -107,6 +113,7 @@ struct LookaheadBody {
     hash: Hash,
     transactions: std::sync::Arc<Vec<Transaction>>,
     accepting_daa: Option<u64>,
+    selected: bool,
     validation: Option<ValidationContext>,
 }
 
@@ -137,37 +144,49 @@ struct VerifiedInput {
 }
 
 impl VerifiedBlock {
+    fn check_inputs<'a>(
+        &self,
+        txs: &'a [Transaction],
+        view: &impl UtxoView,
+        context: ValidationContext,
+        mut accept: impl FnMut(&'a Transaction, UtxoEntry, u64, u32),
+    ) -> bool {
+        if self.context != context || !std::ptr::eq(txs, self.transactions.as_slice()) {
+            return false;
+        }
+        for (i, (tx, checked)) in txs[1..].iter().zip(&self.inputs_and_fees).enumerate() {
+            let [input] = tx.inputs.as_slice() else {
+                return false;
+            };
+            let Some(entry) = view.get(&input.previous_outpoint) else {
+                return false;
+            };
+            if entry != checked.entry || tx.storage_mass() != checked.storage_mass {
+                return false;
+            }
+            accept(tx, entry, checked.fee, (i + 1) as u32);
+        }
+        true
+    }
+
     fn replay<'a>(
         &self,
         txs: &'a [Transaction],
         view: &impl UtxoView,
         context: ValidationContext,
     ) -> Option<Vec<(ValidatedTransaction<'a>, u32)>> {
-        if self.context != context || !std::ptr::eq(txs, self.transactions.as_slice()) {
-            return None;
-        }
-        txs[1..]
-            .iter()
-            .zip(&self.inputs_and_fees)
-            .enumerate()
-            .map(|(index, (tx, checked))| {
-                let [input] = tx.inputs.as_slice() else {
-                    return None;
-                };
-                let entry = view.get(&input.previous_outpoint)?;
-                if entry != checked.entry || tx.storage_mass() != checked.storage_mass {
-                    return None;
-                }
-                let tx = ValidatedTransaction::new(PopulatedTransaction::new(tx, vec![entry]), checked.fee);
-                Some((tx, (index + 1) as u32))
-            })
-            .collect()
+        let mut accepted = Vec::new();
+        self.check_inputs(txs, view, context, |tx, entry, fee, index| {
+            accepted.push((ValidatedTransaction::new(PopulatedTransaction::new(tx, vec![entry]), fee), index));
+        })
+        .then_some(accepted)
     }
 }
 
 struct PreparedDelta {
     transactions: std::sync::Arc<Vec<Transaction>>,
     daa_score: u64,
+    selected: bool,
     inputs: Vec<UtxoEntry>,
     multiset: MuHash,
 }
@@ -187,11 +206,90 @@ impl PreparedDelta {
 #[derive(Default)]
 pub(super) struct BlockLookahead {
     bodies: std::sync::Arc<[LookaheadBody]>,
-    ready: Option<crossbeam_channel::Receiver<BlockHashMap<PreparedBlock>>>,
+    ready: Option<crossbeam_channel::Receiver<PreparedGroup>>,
+}
+
+#[derive(Default)]
+pub(super) struct PreparedGroup {
+    pub blocks: BlockHashMap<PreparedBlock>,
+    pub mergesets: BlockHashMap<PreparedMergeset>,
+}
+
+/// A mergeset whose non-coinbase transactions all passed validation at their predicted inputs.
+/// The coordinator repeats its external UTXO reads before adopting the worker's results.
+pub(super) struct PreparedMergeset {
+    ghostdag: Arc<GhostdagData>,
+    daa_score: u64,
+    external_inputs: Vec<(TransactionOutpoint, UtxoEntry)>,
+    bodies: Vec<(Hash, Arc<Vec<Transaction>>, Vec<u64>)>,
+    diff: PreparedValue<Arc<UtxoDiff>>,
+    multiset: MuHash,
+    rewards: BlockHashMap<BlockRewardData>,
+    acceptance: Vec<MergesetBlockAcceptanceData>,
+    seq_data: MergesetSeqData,
+}
+
+impl PreparedMergeset {
+    pub(super) fn apply(
+        self,
+        processor: &VirtualStateProcessor,
+        ctx: &mut UtxoProcessingContext,
+        view: &impl UtxoView,
+        daa_score: u64,
+    ) -> bool {
+        if !self.matches(ctx.ghostdag_data.as_ref(), daa_score, view, |hash| processor.block_transactions_store.get(hash).ok()) {
+            return false;
+        }
+        ctx.mergeset_diff = self.diff;
+        ctx.multiset_hash.combine(&self.multiset);
+        ctx.mergeset_rewards = self.rewards;
+        ctx.mergeset_acceptance_data = self.acceptance;
+        ctx.prepared_seq_data = Some(self.seq_data);
+        true
+    }
+
+    fn matches(
+        &self,
+        ghostdag: &GhostdagData,
+        daa_score: u64,
+        view: &impl UtxoView,
+        mut body: impl FnMut(Hash) -> Option<Arc<Vec<Transaction>>>,
+    ) -> bool {
+        if daa_score != self.daa_score || !std::ptr::eq(self.ghostdag.as_ref(), ghostdag) {
+            return false;
+        }
+        for (hash, txs, masses) in &self.bodies {
+            let Some(actual) = body(*hash) else { return false };
+            if !Arc::ptr_eq(txs, &actual) || actual[1..].iter().zip(masses).any(|(tx, &mass)| tx.storage_mass() != mass) {
+                return false;
+            }
+        }
+        if self.external_inputs.iter().any(|(outpoint, expected)| view.get(outpoint).as_ref() != Some(expected)) {
+            return false;
+        }
+        true
+    }
+
+    /// A spend can depend on an earlier body in this mergeset or on the selected-parent view.
+    fn record_input(
+        diff: &UtxoDiff,
+        external: &mut Vec<(TransactionOutpoint, UtxoEntry)>,
+        outpoint: TransactionOutpoint,
+        entry: &UtxoEntry,
+    ) -> bool {
+        if let Some(created) = diff.add.get(&outpoint) {
+            return created == entry;
+        }
+        if diff.remove.contains_key(&outpoint) {
+            return false;
+        }
+        external.push((outpoint, entry.clone()));
+        true
+    }
 }
 
 impl BlockLookahead {
-    pub(super) fn finish(&mut self) -> BlockHashMap<PreparedBlock> {
+    pub(super) fn finish(&mut self) -> PreparedGroup {
         self.ready.take().map(|ready| ready.recv().unwrap()).unwrap_or_default()
     }
 }
@@ -200,7 +298,7 @@ impl VirtualStateProcessor {
     /// Prepare signature-cache entries and UTXO multiset deltas while earlier chain blocks are applied.
     /// Input entries and transaction acceptance are always checked against the actual view at application time.
     pub(super) fn prepare_chain_blocks(
-        &self,
+        self: &Arc<Self>,
         chain: &[(Hash, Hash)],
         base: &DbUtxoSetStore,
         diff: &UtxoDiff,
@@ -214,6 +312,7 @@ impl VirtualStateProcessor {
             return BlockLookahead::default();
         }
         let mut bodies = Vec::new();
+        let mut chain_blocks = Vec::new();
         let mut bodies_left = MAX_BODIES;
         let mut body_bytes = 0;
         let daa_scores: SmallVec<[_; 32]> = chain.iter().map(|&(_, hash)| self.headers_store.get_daa_score(hash).unwrap()).collect();
@@ -222,6 +321,7 @@ impl VirtualStateProcessor {
                 continue;
             }
             let ghostdag = self.ghostdag_store.get_data(block_hash).unwrap();
+            chain_blocks.push((block_hash, daa_scores[i], ghostdag.clone()));
             // The chain block's own outputs enter the UTXO set at its child's DAA score.
             // Merge blocks' outputs enter at the current chain block's DAA score.
             let first_parent = (i == 0).then_some((parent, Some(daa_scores[i])));
@@ -235,7 +335,7 @@ impl VirtualStateProcessor {
                 let Ok(txs) = self.block_transactions_store.get(hash) else {
                     continue;
                 };
-                if txs.len() <= 1 {
+                if txs.is_empty() {
                     continue;
                 }
                 body_bytes += txs.iter().map(Transaction::estimate_mem_bytes).sum::<usize>();
@@ -247,7 +347,13 @@ impl VirtualStateProcessor {
                     block_daa_score: if hash == block_hash { daa_scores[i] } else { self.headers_store.get_daa_score(hash).unwrap() },
                     selected_parent: parent,
                 });
-                bodies.push(LookaheadBody { hash, transactions: txs, accepting_daa, validation });
+                bodies.push(LookaheadBody {
+                    hash,
+                    transactions: txs,
+                    accepting_daa,
+                    selected: hash == parent || hash == block_hash,
+                    validation,
+                });
             }
         }
         if bodies.len() < 2 {
@@ -280,12 +386,15 @@ impl VirtualStateProcessor {
         let headers = self.headers_store.clone();
         let reachability = self.reachability_service.clone();
         let finality_depth = self.finality_depth;
+        let processor = Arc::clone(self);
         let (done, ready) = crossbeam_channel::bounded(1);
         self.thread_pool.spawn(move || {
             let transactions_by_id: BlockHashMap<_> = previous_bodies
                 .iter()
                 .chain(current_bodies.iter())
-                .flat_map(|b| b.transactions.iter().map(|tx| (tx.id(), (tx, b.accepting_daa))))
+                // Only selected-parent coinbases can create outputs. Side-block coinbases
+                // may have the same transaction ID as a selected coinbase at another DAA score.
+                .flat_map(|body| body.transactions.iter().skip(usize::from(!body.selected)).map(|tx| (tx.id(), (tx, body.accepting_daa))))
                 .collect();
             let mut prepared: Vec<_> = current_bodies
                 .par_iter()
@@ -303,19 +412,20 @@ impl VirtualStateProcessor {
                             if let Some(modified) = changed.get(prev) {
                                 return modified.clone();
                             }
-                            let entry = transactions_by_id
-                                .get(&prev.transaction_id)
-                                .and_then(|(source, score)| {
-                                    let output = source.outputs.get(prev.index as usize)?;
-                                    Some(UtxoEntry::new(
+                            if let Some((source, score)) = transactions_by_id.get(&prev.transaction_id)
+                                && let (Some(output), Some(score)) = (source.outputs.get(prev.index as usize), score)
+                            {
+                                return (output.script_public_key.script().len() == 34).then(|| {
+                                    UtxoEntry::new(
                                         output.value,
                                         output.script_public_key.clone(),
-                                        (*score)?,
+                                        *score,
                                         source.is_coinbase(),
                                         output.covenant.map(|c| c.covenant_id),
-                                    ))
-                                })
-                                .or_else(|| base.get(prev))?;
+                                    )
+                                });
+                            }
+                            let entry = base.get(prev)?;
                             (entry.script_public_key.script().len() == 34).then_some(entry)
                         })
                         .collect();
@@ -364,10 +474,13 @@ impl VirtualStateProcessor {
                     let delta = daa_score.and_then(|daa_score| {
                         let inputs: Vec<_> = entries.into_iter().collect::<Option<_>>()?;
                         let mut multiset = MuHash::new();
+                        if body.selected {
+                            multiset.add_transaction(&ValidatedTransaction::new_coinbase(&txs[0]), daa_score);
+                        }
                         for (tx, input) in txs[1..].iter().zip(&inputs) {
                             multiset.add_transaction(&PopulatedTransaction::new(tx, vec![input.clone()]), daa_score);
                         }
-                        Some(PreparedDelta { transactions: txs.clone(), daa_score, inputs, multiset })
+                        Some(PreparedDelta { transactions: txs.clone(), daa_score, selected: body.selected, inputs, multiset })
                     });
                     (hash, PreparedBlock { signatures_cached, delta, verified })
                 })
@@ -377,9 +490,114 @@ impl VirtualStateProcessor {
                     group.iter_mut().filter_map(|(_, b)| b.delta.as_mut().map(|d| &mut d.multiset)).collect();
                 MuHash::batch_normalize(&mut deltas);
             });
-            let _ = done.send(prepared.into_iter().collect());
+            let blocks: BlockHashMap<_> = prepared.into_iter().collect();
+            let mergesets = chain_blocks
+                .into_par_iter()
+                .filter_map(|(hash, daa, ghostdag)| {
+                    processor.prepare_mergeset(ghostdag, daa, &blocks).map(|mergeset| (hash, mergeset))
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect();
+            let _ = done.send(PreparedGroup { blocks, mergesets });
         });
         BlockLookahead { bodies, ready: Some(ready) }
+    }
+
+    /// Build the common all-accepted result using the same block order and transaction validator
+    /// as ordered replay. A missing, rejected or conflicting input leaves this mergeset to replay.
+    fn prepare_mergeset(
+        &self,
+        ghostdag: Arc<GhostdagData>,
+        daa_score: u64,
+        blocks: &BlockHashMap<PreparedBlock>,
+    ) -> Option<PreparedMergeset> {
+        let mut ctx = UtxoProcessingContext::new(ghostdag.clone().into(), MuHash::new());
+        let mut external_inputs = Vec::new();
+        let mut bodies = Vec::new();
+        for hash in ghostdag.consensus_ordered_mergeset(self.ghostdag_store.as_ref()) {
+            let body = blocks.get(&hash)?;
+            let delta = body.delta.as_ref()?;
+            let selected = hash == ghostdag.selected_parent;
+            if delta.daa_score != daa_score || delta.selected != selected {
+                return None;
+            }
+            let txs = &delta.transactions;
+            let block_daa_score = self.headers_store.get_daa_score(hash).ok()?;
+            let context = ValidationContext { pov_daa_score: daa_score, block_daa_score, selected_parent: ghostdag.selected_parent };
+            let checked = body.verified.as_ref().filter(|v| v.context == context);
+            let mut accepted = Vec::with_capacity(txs.len());
+            let mut masses = Vec::with_capacity(txs.len() - 1);
+            let mut fees = 0u64;
+            if selected {
+                Arc::make_mut(ctx.mergeset_diff.value_mut())
+                    .add_transaction(&ValidatedTransaction::new_coinbase(&txs[0]), daa_score)
+                    .ok()?;
+                accepted.push(AcceptedTxEntry { transaction_id: txs[0].id(), index_within_block: 0 });
+            }
+            // A block reads one common view before any of its non-coinbase transactions is applied.
+            for (i, (tx, entry)) in txs[1..].iter().zip(&delta.inputs).enumerate() {
+                let [input] = tx.inputs.as_slice() else { return None };
+                let outpoint = input.previous_outpoint;
+                if !PreparedMergeset::record_input(ctx.mergeset_diff.value(), &mut external_inputs, outpoint, entry) {
+                    return None;
+                }
+                let (fee, mass) = if selected {
+                    // Re-evaluate the selected parent's non-script checks at the child's POV score.
+                    let snapshot = tx.clone();
+                    let accessor = SeqCommitAccessor::new(
+                        ghostdag.selected_parent,
+                        &self.reachability_service,
+                        &self.headers_store,
+                        self.finality_depth,
+                    );
+                    let fee = self
+                        .transaction_validator
+                        .validate_populated_transaction_and_get_fee(
+                            &PopulatedTransaction::new(&snapshot, vec![entry.clone()]),
+                            daa_score,
+                            block_daa_score,
+                            TxValidationFlags::SkipScriptChecks,
+                            None,
+                            Some(&accessor),
+                        )
+                        .ok()?;
+                    (fee, snapshot.storage_mass())
+                } else {
+                    let checked = checked?.inputs_and_fees.get(i)?;
+                    if &checked.entry != entry {
+                        return None;
+                    }
+                    (checked.fee, checked.storage_mass)
+                };
+                fees = fees.checked_add(fee)?;
+                masses.push(mass);
+                accepted.push(AcceptedTxEntry { transaction_id: tx.id(), index_within_block: (i + 1) as u32 });
+            }
+            for (tx, entry) in txs[1..].iter().zip(&delta.inputs) {
+                Arc::make_mut(ctx.mergeset_diff.value_mut())
+                    .add_transaction(&PopulatedTransaction::new(tx, vec![entry.clone()]), daa_score)
+                    .ok()?;
+            }
+            ctx.multiset_hash.combine(&delta.multiset);
+            let coinbase = self.coinbase_manager.deserialize_coinbase_payload(&txs[0].payload).ok()?;
+            ctx.mergeset_rewards.insert(hash, BlockRewardData::new(coinbase.subsidy, fees, coinbase.miner_data.script_public_key));
+            ctx.mergeset_acceptance_data.push(MergesetBlockAcceptanceData { block_hash: hash, accepted_transactions: accepted });
+            bodies.push((hash, txs.clone(), masses));
+        }
+        let seq_data = self.collect_mergeset_seq_data(&ctx);
+        ctx.mergeset_diff.prepare().ok()?;
+        Some(PreparedMergeset {
+            ghostdag,
+            daa_score,
+            external_inputs,
+            bodies,
+            diff: ctx.mergeset_diff,
+            multiset: ctx.multiset_hash,
+            rewards: ctx.mergeset_rewards,
+            acceptance: ctx.mergeset_acceptance_data,
+            seq_data,
+        })
     }
 
     fn can_prevalidate(tx: &Transaction, entry: &UtxoEntry) -> bool {
@@ -403,8 +621,7 @@ impl VirtualStateProcessor {
         let selected_parent_transactions = self.block_transactions_store.get(ctx.selected_parent()).unwrap();
         let validated_coinbase = ValidatedTransaction::new_coinbase(&selected_parent_transactions[0]);
 
-        ctx.mergeset_diff.add_transaction(&validated_coinbase, pov_daa_score).unwrap();
-        ctx.multiset_hash.add_transaction(&validated_coinbase, pov_daa_score);
+        Arc::make_mut(ctx.mergeset_diff.value_mut()).add_transaction(&validated_coinbase, pov_daa_score).unwrap();
         let validated_coinbase_id = validated_coinbase.id();
 
         for (i, (merged_block, txs)) in once((ctx.selected_parent(), selected_parent_transactions))
@@ -416,7 +633,7 @@ impl VirtualStateProcessor {
             .enumerate()
         {
             // Create a composed UTXO view from the selected parent UTXO view + the mergeset UTXO diff
-            let composed_view = selected_parent_utxo_view.compose(&ctx.mergeset_diff);
+            let composed_view = selected_parent_utxo_view.compose(ctx.mergeset_diff.value().as_ref());
 
             // The first block in the mergeset is always the selected parent
             let is_selected_parent = i == 0;
@@ -431,10 +648,12 @@ impl VirtualStateProcessor {
             // which we skip for selected-parent transactions.
             let validation_flags = if is_selected_parent { TxValidationFlags::SkipScriptChecks } else { TxValidationFlags::Full };
             let validated_transactions = if txs.len() == 1 {
-                // The selected parent coinbase was applied above. Other coinbases are never accepted.
+                if is_selected_parent {
+                    ctx.multiset_hash.add_transaction(&ValidatedTransaction::new_coinbase(&txs[0]), pov_daa_score);
+                }
                 SmallVec::new()
             } else {
-                let (validated, inner_multiset) = self.validate_transactions_with_muhash_in_parallel(
+                let (validated, inner_multiset, used_coinbase) = self.validate_transactions_with_muhash_in_parallel(
                     &txs,
                     &composed_view,
                     pov_daa_score,
@@ -444,12 +663,15 @@ impl VirtualStateProcessor {
                     preverified_blocks.get(&merged_block),
                 );
                 ctx.multiset_hash.combine(&inner_multiset);
+                if is_selected_parent && !used_coinbase {
+                    ctx.multiset_hash.add_transaction(&ValidatedTransaction::new_coinbase(&txs[0]), pov_daa_score);
+                }
                 validated
             };
 
             let mut block_fee = 0u64;
             for (validated_tx, _) in validated_transactions.iter() {
-                ctx.mergeset_diff.add_transaction(validated_tx, pov_daa_score).unwrap();
+                Arc::make_mut(ctx.mergeset_diff.value_mut()).add_transaction(validated_tx, pov_daa_score).unwrap();
                 block_fee += validated_tx.calculated_fee;
             }
 
@@ -543,7 +765,17 @@ impl VirtualStateProcessor {
         // build_block_template -> validate_block_template_transaction: use the block DAA score as the
         // POV DAA score, and use the selected parent as the seqcommit context. Later, calculate_utxo_state
         // relies on this check when replaying this block as a selected parent.
-        let current_utxo_view = selected_parent_utxo_view.compose(&ctx.mergeset_diff);
+        let current_utxo_view = selected_parent_utxo_view.compose(ctx.mergeset_diff.value().as_ref());
+        let validation_context = ValidationContext {
+            pov_daa_score: header.daa_score,
+            block_daa_score: header.daa_score,
+            selected_parent: ctx.selected_parent(),
+        };
+        if let Some(verified) = prepared.and_then(|b| b.verified.as_ref())
+            && verified.check_inputs(&txs, &current_utxo_view, validation_context, |_, _, _, _| {})
+        {
+            return Ok(smt_build);
+        }
         let validated_transactions = self.validate_transactions_in_parallel(
             &txs,
             &current_utxo_view,
@@ -632,7 +864,7 @@ impl VirtualStateProcessor {
         flags: TxValidationFlags,
         selected_parent: Hash,
         prepared: Option<&PreparedBlock>,
-    ) -> (SmallVec<[(ValidatedTransaction<'a>, u32); 2]>, MuHash) {
+    ) -> (SmallVec<[(ValidatedTransaction<'a>, u32); 2]>, MuHash, bool) {
         let signatures_cached = prepared.is_some_and(|block| block.signatures_cached);
         if let Some(delta) = prepared.and_then(|block| block.delta.as_ref()) {
             let accepted = self.validate_transactions_in_parallel(
@@ -644,7 +876,8 @@ impl VirtualStateProcessor {
                 selected_parent,
                 prepared,
             );
-            let multiset = if delta.matches(pov_daa_score, &accepted) {
+            let used = delta.selected == (flags == TxValidationFlags::SkipScriptChecks) && delta.matches(pov_daa_score, &accepted);
+            let multiset = if used {
                 delta.multiset.clone()
             } else {
                 let mut multiset = MuHash::new();
@@ -653,7 +886,7 @@ impl VirtualStateProcessor {
                 }
                 multiset
             };
-            return (SmallVec::from_vec(accepted), multiset);
+            return (SmallVec::from_vec(accepted), multiset, used && delta.selected);
         }
 
         let empty = || (SmallVec::new(), MuHash::new());
@@ -668,10 +901,11 @@ impl VirtualStateProcessor {
         };
 
         if Self::validate_inline(txs, flags, signatures_cached) {
-            return txs.iter().enumerate().skip(1).fold(empty(), accumulate);
+            let (accepted, multiset) = txs.iter().enumerate().skip(1).fold(empty(), accumulate);
+            return (accepted, multiset, false);
         }
 
-        self.thread_pool.install(|| {
+        let (accepted, multiset) = self.thread_pool.install(|| {
             txs.par_iter()
                 .enumerate()
                 .skip(1)
@@ -682,7 +916,8 @@ impl VirtualStateProcessor {
                     (accepted, multiset)
                 })
                 .unwrap_or_else(empty)
-        })
+        });
+        (accepted, multiset, false)
     }
 
     fn validate_inline(txs: &[Transaction], flags: TxValidationFlags, signatures_cached: bool) -> bool {
@@ -946,7 +1181,7 @@ impl VirtualStateProcessor {
     /// correctness. Returns the SmtBuild to flush so subsequent blocks can read updated state.
     fn recompute_seq_commit(
         &self,
-        ctx: &UtxoProcessingContext,
+        ctx: &mut UtxoProcessingContext,
         header: &Header,
     ) -> BlockProcessResult<(Hash, kaspa_smt_store::processor::SmtBuild)> {
         use kaspa_seq_commit::hashing::mergeset_context_hash;
@@ -965,7 +1200,7 @@ impl VirtualStateProcessor {
         let inactivity_shortcut = self.inactivity_shortcut(inactivity_shortcut_block);
 
         let parent_seq_commit = parent_header.accepted_id_merkle_root;
-        let data = self.collect_mergeset_seq_data(ctx);
+        let data = ctx.prepared_seq_data.take().unwrap_or_else(|| self.collect_mergeset_seq_data(ctx));
         let lane_updates = self.resolve_lane_updates(
             &data,
             &context_hash,
@@ -1005,6 +1240,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prepared_mergeset_requires_the_same_bodies_context_and_live_inputs() {
+        use kaspa_consensus_core::utxo::utxo_collection::UtxoCollection;
+        let g = Arc::new(GhostdagData::default());
+        let block = Hash::from(8);
+        let txs = Arc::new(vec![Transaction::default(), Transaction::default()]);
+        let outpoint = TransactionOutpoint::new(22.into(), 1);
+        let entry = UtxoEntry { amount: 15, block_daa_score: 1, ..Default::default() };
+        let mut delta = UtxoDiff::default();
+        let mut inputs = Vec::new();
+        assert!(PreparedMergeset::record_input(&delta, &mut inputs, outpoint, &entry));
+        delta.add.insert(outpoint, entry.clone());
+        assert!(PreparedMergeset::record_input(&delta, &mut inputs, outpoint, &entry));
+        let changed = UtxoEntry { amount: 14, ..entry.clone() };
+        assert!(!PreparedMergeset::record_input(&delta, &mut inputs, outpoint, &changed));
+        delta.add.remove(&outpoint);
+        delta.remove.insert(outpoint, entry.clone());
+        assert!(!PreparedMergeset::record_input(&delta, &mut inputs, outpoint, &entry));
+        assert_eq!(inputs.len(), 1);
+
+        let prepared = PreparedMergeset {
+            ghostdag: g.clone(),
+            daa_score: 40,
+            external_inputs: inputs,
+            bodies: vec![(block, txs.clone(), vec![0])],
+            diff: PreparedValue::new(Arc::new(delta)),
+            multiset: MuHash::new(),
+            rewards: Default::default(),
+            acceptance: Default::default(),
+            seq_data: MergesetSeqData { lane_activities: Default::default(), miner_payload_leaves: vec![] },
+        };
+        let mut view = UtxoCollection::default();
+        let load = |h| (h == block).then(|| txs.clone());
+        assert!(!prepared.matches(&g, 40, &view, load));
+        view.insert(outpoint, entry);
+        assert!(prepared.matches(&g, 40, &view, load));
+        assert!(!prepared.matches(&g, 41, &view, load));
+        assert!(!prepared.matches(&g.as_ref().clone(), 40, &view, load));
+        assert!(!prepared.matches(&g, 40, &view, |_| Some(Arc::new(txs.as_ref().clone()))));
+        txs[1].set_storage_mass(1);
+        assert!(!prepared.matches(&g, 40, &view, load));
+        txs[1].set_storage_mass(0);
+        view.insert(outpoint, changed);
+        assert!(!prepared.matches(&g, 40, &view, load));
+    }
+
+    #[test]
     fn lookahead_matches_inputs_and_validation_context() {
         use kaspa_consensus_core::{
             tx::{TransactionInput, TransactionOutpoint},
@@ -1025,8 +1306,13 @@ mod tests {
             context,
             inputs_and_fees: vec![VerifiedInput { entry: entry.clone(), fee: 10, storage_mass: 0 }],
         };
-        let delta =
-            PreparedDelta { transactions: transactions.clone(), daa_score: 11, inputs: vec![entry.clone()], multiset: MuHash::new() };
+        let delta = PreparedDelta {
+            transactions: transactions.clone(),
+            daa_score: 11,
+            selected: false,
+            inputs: vec![entry.clone()],
+            multiset: MuHash::new(),
+        };
         let accepted = checked.replay(&transactions, &view, context).unwrap();
         assert_eq!(accepted[0].0.calculated_fee, 10);
         assert_eq!(accepted[0].1, 1);

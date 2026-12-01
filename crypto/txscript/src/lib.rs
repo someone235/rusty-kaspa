@@ -65,6 +65,8 @@ use crate::runtime_resource_meter::RuntimeResourceMeter;
 pub use crate::seq_commit_accessor::SeqCommitAccessor;
 pub use standard::*;
 
+mod schnorr;
+
 pub mod seq_commit_accessor;
 
 pub mod engine_context;
@@ -906,7 +908,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         if let Some(valid) = self.sig_cache.get(&sig_cache_key) {
             Ok(valid)
         } else {
-            let valid = sig.verify(&secp_msg, &pk).is_ok();
+            let valid = schnorr::verify(&sig, &secp_msg, &pk, &key_bytes);
             self.sig_cache.insert(sig_cache_key, valid);
             Ok(valid)
         }

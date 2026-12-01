@@ -77,7 +77,7 @@ pub trait BlockWindowCacheReader {
 impl BlockWindowCacheReader for BlockWindowCacheStore {
     #[inline(always)]
     fn get(&self, hash: &Hash) -> Option<Arc<BlockWindowHeap>> {
-        self.inner.get(hash)
+        super::header_staging::window(std::ptr::from_ref(self).addr(), *hash).or_else(|| self.inner.get(hash))
     }
 }
 

@@ -18,13 +18,15 @@ use crate::{
     },
     pipeline::{
         MAX_INLINE_BLOCKS, ProcessingCounters,
-        deps_manager::{BlockProcessingMessage, BlockTaskDependencyManager, TaskId, VirtualStateProcessingMessage},
+        deps_manager::{
+            BlockProcessingMessage, BlockResultSender, BlockTask, BlockTaskDependencyManager, TaskId, VirtualStateProcessingMessage,
+        },
     },
     processes::{coinbase::CoinbaseManager, transaction_validator::TransactionValidator},
 };
 use crossbeam_channel::{Receiver, Sender};
 use kaspa_consensus_core::{
-    KType,
+    BlockHashSet, KType,
     block::Block,
     blockstatus::BlockStatus::{self, StatusHeaderOnly, StatusInvalid},
     config::{genesis::GenesisBlock, params::Params},
@@ -36,12 +38,16 @@ use kaspa_consensus_notify::{
     root::ConsensusNotificationRoot,
 };
 use kaspa_consensusmanager::SessionLock;
+use kaspa_database::prelude::StoreResultExt;
 use kaspa_hashes::Hash;
 use kaspa_notify::notifier::Notify;
+use kaspa_utils::mem_size::MemSizeEstimator;
 use parking_lot::RwLock;
-use rayon::ThreadPool;
+use rayon::{ThreadPool, prelude::*};
 use rocksdb::WriteBatch;
 use std::sync::{Arc, atomic::Ordering};
+
+type BodyJob = (BlockTask, BlockResultSender, BlockResultSender);
 
 pub struct BlockBodyProcessor {
     // Channels
@@ -133,20 +139,39 @@ impl BlockBodyProcessor {
     }
 
     pub fn worker(self: &Arc<BlockBodyProcessor>) {
-        while let Ok(msg) = self.receiver.recv() {
-            match msg {
-                BlockProcessingMessage::Exit => break,
-                BlockProcessingMessage::Process(task, block_result_transmitter, virtual_result_transmitter) => {
-                    if let Some(task_id) =
-                        self.task_manager.register(task, block_result_transmitter, virtual_result_transmitter, false)
-                    {
-                        let processor = self.clone();
-                        self.thread_pool.spawn(move || {
-                            processor.queue_block(task_id);
-                        });
+        while let Ok(BlockProcessingMessage::Process(task, block_result, virtual_result)) = self.receiver.recv() {
+            if !task.is_ordinary() || self.receiver.len() < 8 {
+                self.queue_job((task, block_result, virtual_result));
+                continue;
+            }
+            let mut jobs = vec![(task, block_result, virtual_result)];
+            let mut exiting = false;
+            for msg in self.receiver.try_iter().take(63) {
+                match msg {
+                    BlockProcessingMessage::Process(task, block_result, virtual_result) => {
+                        jobs.push((task, block_result, virtual_result))
+                    }
+                    BlockProcessingMessage::Exit => {
+                        exiting = true;
+                        break;
                     }
                 }
-            };
+            }
+            self.task_manager.wait_for_idle();
+            if let Some(masses) = self.try_commit_batch(&jobs) {
+                for ((task, block_result, virtual_result), mass) in jobs.into_iter().zip(masses) {
+                    self.report_body(task.block(), mass);
+                    let _ = block_result.send(Ok(BlockStatus::StatusUTXOPendingVerification));
+                    self.sender.send(VirtualStateProcessingMessage::Process(task, virtual_result)).unwrap();
+                }
+            } else {
+                for job in jobs {
+                    self.queue_job(job);
+                }
+            }
+            if exiting {
+                break;
+            }
         }
 
         // Wait until all workers are idle before exiting
@@ -154,6 +179,69 @@ impl BlockBodyProcessor {
 
         // Pass the exit signal on to the following processor
         self.sender.send(VirtualStateProcessingMessage::Exit).unwrap();
+    }
+
+    fn queue_job(self: &Arc<Self>, (task, block_result, virtual_result): BodyJob) {
+        if let Some(id) = self.task_manager.register(task, block_result, virtual_result, false) {
+            let processor = self.clone();
+            self.thread_pool.spawn(move || processor.queue_block(id));
+        }
+    }
+
+    /// Check independent bodies on the pool, then publish consecutive ready bodies in one atomic write.
+    /// Duplicate, missing-parent, trusted and invalid bodies take the usual per-block path.
+    fn try_commit_batch(self: &Arc<Self>, jobs: &[BodyJob]) -> Option<Vec<Mass>> {
+        if jobs.iter().any(|(task, ..)| !task.is_ordinary()) {
+            return None;
+        }
+        let mut bytes = 0usize;
+        for (task, ..) in jobs {
+            for tx in task.block().transactions.iter() {
+                bytes = bytes.checked_add(tx.estimate_mem_bytes())?;
+                if bytes > 4 * 1024 * 1024 {
+                    return None;
+                }
+            }
+        }
+        // A pool worker could already be waiting behind a pruning writer. Finish the
+        // independent work before holding the coordinator's pruning read guard.
+        let masses: Option<Vec<_>> = self.thread_pool.install(|| {
+            jobs.par_iter().with_min_len(8).map(|(task, ..)| self.validate_body_in_isolation(task.block()).ok()).collect()
+        });
+        let masses = masses?;
+        let _prune = self.pruning_lock.blocking_read();
+        {
+            let statuses = self.statuses_store.read();
+            let mut earlier = BlockHashSet::default();
+            for (task, ..) in jobs {
+                let block = task.block();
+                if statuses.get(block.hash()).unwrap() != StatusHeaderOnly
+                    || !block.header.direct_parents().iter().all(|parent| {
+                        earlier.contains(parent) || statuses.get(*parent).optional().unwrap().is_some_and(|s| s.has_block_body())
+                    })
+                    || !earlier.insert(block.hash())
+                {
+                    return None;
+                }
+            }
+        }
+        for (task, ..) in jobs {
+            self.validate_body_with_known_parents(task.block()).ok()?;
+        }
+        let mut batch = WriteBatch::default();
+        for (task, ..) in jobs {
+            let block = task.block();
+            self.block_transactions_store.insert_batch(&mut batch, block.hash(), block.transactions.clone()).unwrap();
+        }
+        let mut tips = self.body_tips_store.write();
+        tips.add_tips_batch(&mut batch, jobs.iter().map(|(t, ..)| (t.block().hash(), t.block().header.direct_parents()))).unwrap();
+        let mut statuses = self.statuses_store.write();
+        for (task, ..) in jobs {
+            let block = task.block();
+            statuses.set_batch(&mut batch, block.hash(), BlockStatus::StatusUTXOPendingVerification).unwrap();
+        }
+        self.db.write(batch).unwrap();
+        Some(masses)
     }
 
     fn queue_block(self: &Arc<BlockBodyProcessor>, mut task_id: TaskId) {
@@ -215,6 +303,11 @@ impl BlockBodyProcessor {
 
         self.commit_body(block.hash(), block.header.direct_parents(), block.transactions.clone());
 
+        self.report_body(block, mass);
+        Ok(BlockStatus::StatusUTXOPendingVerification)
+    }
+
+    fn report_body(&self, block: &Block, mass: Mass) {
         // Send a BlockAdded notification
         self.notification_root
             .notify(Notification::BlockAdded(BlockAddedNotification::new(block.to_owned())))
@@ -226,7 +319,6 @@ impl BlockBodyProcessor {
         self.counters.storage_mass_counts.fetch_add(mass.contextual.storage_mass, Ordering::Relaxed);
         self.counters.compute_mass_counts.fetch_add(mass.non_contextual.compute_mass, Ordering::Relaxed);
         self.counters.transient_mass_counts.fetch_add(mass.non_contextual.transient_mass, Ordering::Relaxed);
-        Ok(BlockStatus::StatusUTXOPendingVerification)
     }
 
     fn validate_body(self: &Arc<BlockBodyProcessor>, block: &Block, is_trusted: bool) -> BlockProcessResult<Mass> {
@@ -267,5 +359,52 @@ impl BlockBodyProcessor {
 
         // Write the genesis body
         self.commit_body(self.genesis.hash, &[], Arc::new(self.genesis.build_genesis_transactions()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::ConfigBuilder, consensus::test_consensus::TestConsensus, params::SIMNET_PARAMS};
+    use kaspa_consensus_core::api::ConsensusApi;
+
+    fn job(block: Block) -> BodyJob {
+        let (block_result, _) = tokio::sync::oneshot::channel();
+        let (virtual_result, _) = tokio::sync::oneshot::channel();
+        (BlockTask::Ordinary { block }, block_result, virtual_result)
+    }
+
+    #[tokio::test]
+    async fn body_batch_publishes_only_after_all_bodies_are_ready() {
+        let config = ConfigBuilder::new(SIMNET_PARAMS).skip_proof_of_work().build();
+        let consensus = TestConsensus::new(&config);
+        let handles = consensus.init();
+        let mut blocks = Vec::new();
+        let mut parent = config.genesis.hash;
+        for id in 1..=4u64 {
+            let block = consensus.build_block_with_parents_and_transactions(id.into(), vec![parent], vec![]).to_immutable();
+            consensus.validate_and_insert_block(Block::from_header_arc(block.header.clone())).block_task.await.unwrap();
+            parent = block.hash();
+            blocks.push(block);
+        }
+
+        let processor = consensus.block_body_processor();
+        let reversed: Vec<_> = blocks.iter().rev().cloned().map(job).collect();
+        assert!(processor.try_commit_batch(&reversed).is_none());
+        let mut bad_merkle: Vec<_> = blocks.iter().cloned().map(job).collect();
+        bad_merkle[3] = job(Block::from_arcs(blocks[3].header.clone(), blocks[0].transactions.clone()));
+        assert!(processor.try_commit_batch(&bad_merkle).is_none());
+        for block in &blocks {
+            assert_eq!(consensus.block_status(block.hash()), StatusHeaderOnly);
+            assert!(!processor.block_transactions_store.has(block.hash()).unwrap());
+        }
+        let ordered: Vec<_> = blocks.iter().cloned().map(job).collect();
+        assert_eq!(processor.try_commit_batch(&ordered).unwrap().len(), blocks.len());
+        assert!(processor.try_commit_batch(&ordered).is_none());
+        for block in &blocks {
+            assert_eq!(consensus.block_status(block.hash()), BlockStatus::StatusUTXOPendingVerification);
+            assert!(processor.block_transactions_store.has(block.hash()).unwrap());
+        }
+        consensus.shutdown(handles);
     }
 }

@@ -19,6 +19,10 @@ use std::sync::Arc;
 impl BlockBodyProcessor {
     pub fn validate_body_in_context(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
         self.check_parent_bodies_exist(block)?;
+        self.validate_body_with_known_parents(block)
+    }
+
+    pub(super) fn validate_body_with_known_parents(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
         self.check_coinbase_blue_score_and_subsidy(block)?;
         self.check_block_transactions_in_context(block)
     }

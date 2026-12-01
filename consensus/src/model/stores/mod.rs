@@ -5,6 +5,7 @@ pub mod children;
 pub mod daa;
 pub mod depth;
 pub mod ghostdag;
+pub(crate) mod header_staging;
 pub mod headers;
 pub mod headers_selected_tip;
 pub mod past_pruning_points;

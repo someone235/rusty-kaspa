@@ -321,6 +321,9 @@ impl DbGhostdagStore {
 
 impl GhostdagStoreReader for DbGhostdagStore {
     fn get_blue_score(&self, hash: Hash) -> Result<u64, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.ghostdag.blue_score) {
+            return Ok(v);
+        }
         if let Some(ghostdag_data) = self.access.read_from_cache(hash) {
             return Ok(ghostdag_data.blue_score);
         }
@@ -328,6 +331,9 @@ impl GhostdagStoreReader for DbGhostdagStore {
     }
 
     fn get_blue_work(&self, hash: Hash) -> Result<BlueWorkType, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.ghostdag.blue_work) {
+            return Ok(v);
+        }
         if let Some(ghostdag_data) = self.access.read_from_cache(hash) {
             return Ok(ghostdag_data.blue_work);
         }
@@ -335,6 +341,9 @@ impl GhostdagStoreReader for DbGhostdagStore {
     }
 
     fn get_selected_parent(&self, hash: Hash) -> Result<Hash, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.ghostdag.selected_parent) {
+            return Ok(v);
+        }
         if let Some(ghostdag_data) = self.access.read_from_cache(hash) {
             return Ok(ghostdag_data.selected_parent);
         }
@@ -342,26 +351,44 @@ impl GhostdagStoreReader for DbGhostdagStore {
     }
 
     fn get_mergeset_blues(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.ghostdag.mergeset_blues.clone()) {
+            return Ok(v);
+        }
         Ok(Arc::clone(&self.access.read(hash)?.mergeset_blues))
     }
 
     fn get_mergeset_reds(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.ghostdag.mergeset_reds.clone()) {
+            return Ok(v);
+        }
         Ok(Arc::clone(&self.access.read(hash)?.mergeset_reds))
     }
 
     fn get_blues_anticone_sizes(&self, hash: Hash) -> Result<HashKTypeMap, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.ghostdag.blues_anticone_sizes.clone()) {
+            return Ok(v);
+        }
         Ok(Arc::clone(&self.access.read(hash)?.blues_anticone_sizes))
     }
 
     fn get_data(&self, hash: Hash) -> Result<Arc<GhostdagData>, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.ghostdag.clone()) {
+            return Ok(v);
+        }
         self.access.read(hash)
     }
 
     fn get_compact_data(&self, hash: Hash) -> Result<CompactGhostdagData, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.ghostdag.to_compact()) {
+            return Ok(v);
+        }
         self.compact_access.read(hash)
     }
 
     fn has(&self, hash: Hash) -> Result<bool, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |_| true) {
+            return Ok(v);
+        }
         self.access.has(hash)
     }
 }

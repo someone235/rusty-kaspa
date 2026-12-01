@@ -50,6 +50,7 @@ impl PruningProofManager {
         trusted_set: &[TrustedBlock],
         header_only_chain_segment: &[Arc<Header>],
     ) -> PruningImportResult<()> {
+        let _import = self.header_import_lock.write();
         // Following validation of a pruning proof, various consensus storages must be updated
 
         let pruning_point_header = proof[0].last().unwrap().clone();
@@ -103,7 +104,7 @@ impl PruningProofManager {
         )?;
 
         // Populate headers/reachability (using the PP chain segment mapping)
-        self.populate_reachability_and_headers(&expanded_proof, header_only_chain_segment, &chain_segment_map)?;
+        self.populate_reachability_and_headers_locked(&expanded_proof, header_only_chain_segment, &chain_segment_map)?;
 
         // Sanity check
         {
@@ -187,6 +188,16 @@ impl PruningProofManager {
     }
 
     pub fn populate_reachability_and_headers(
+        &self,
+        proof: &PruningPointProof,
+        header_only_chain_segment: &[Arc<Header>],
+        chain_segment_map: &BlockHashMap<Hash>,
+    ) -> PruningImportResult<()> {
+        let _import = self.header_import_lock.write();
+        self.populate_reachability_and_headers_locked(proof, header_only_chain_segment, chain_segment_map)
+    }
+
+    fn populate_reachability_and_headers_locked(
         &self,
         proof: &PruningPointProof,
         header_only_chain_segment: &[Arc<Header>],

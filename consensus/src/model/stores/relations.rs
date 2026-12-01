@@ -95,10 +95,18 @@ impl DbRelationsStore {
 
 impl RelationsStoreReader for DbRelationsStore {
     fn get_parents(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |h| h.parents.clone()) {
+            return Ok(v);
+        }
         self.parents_access.read(hash)
     }
 
     fn get_children(&self, hash: Hash) -> StoreResult<ReadLock<BlockHashSet>> {
+        if let Some((new_parent, children)) = super::header_staging::children(self, hash) {
+            let mut set = if new_parent { BlockHashSet::default() } else { self.children_store.get(hash)?.read().clone() };
+            set.extend(children);
+            return Ok(set.into());
+        }
         if !self.parents_access.has(hash)? {
             // Children store is iterator based so it might just be empty, hence we check
             // the parents store
@@ -109,6 +117,9 @@ impl RelationsStoreReader for DbRelationsStore {
     }
 
     fn has(&self, hash: Hash) -> Result<bool, StoreError> {
+        if let Some(v) = super::header_staging::read(self, hash, |_| true) {
+            return Ok(v);
+        }
         if self.parents_access.has(hash)? { Ok(true) } else { Ok(false) }
     }
 

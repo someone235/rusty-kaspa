@@ -40,7 +40,7 @@ use crate::{
         ProcessingCounters,
         deps_manager::VirtualStateProcessingMessage,
         pruning_processor::processor::PruningProcessingMessage,
-        virtual_processor::utxo_validation::{BlockLookahead, UtxoProcessingContext},
+        virtual_processor::utxo_validation::{BlockLookahead, PreparedGroup, UtxoProcessingContext},
     },
     processes::{
         coinbase::CoinbaseManager,
@@ -392,7 +392,7 @@ impl VirtualStateProcessor {
     /// The function returns the top-most UTXO-valid block on `chain(to)` which is ideally
     /// `to` itself (with the exception of returning `from` if `to` is already known to be UTXO disqualified).
     /// When returning it is guaranteed that `diff` holds the diff of the returned block from virtual
-    fn calculate_utxo_state_relatively(&self, stores: &VirtualStores, diff: &mut UtxoDiff, from: Hash, to: Hash) -> Hash {
+    fn calculate_utxo_state_relatively(self: &Arc<Self>, stores: &VirtualStores, diff: &mut UtxoDiff, from: Hash, to: Hash) -> Hash {
         // Avoid reorging if disqualified status is already known
         if self.statuses_store.read().get(to).unwrap() == StatusDisqualifiedFromChain {
             return from;
@@ -430,13 +430,13 @@ impl VirtualStateProcessor {
             (blocks, work)
         });
         let mut blocks = smallvec::SmallVec::<[(Hash, Hash); 32]>::new().into_iter();
-        let mut preverified_blocks = BlockHashMap::default();
+        let mut prepared = PreparedGroup::default();
         loop {
             let Some((selected_parent, current)) = blocks.next() else {
                 let Some((group, mut work)) = pending.take() else {
                     break;
                 };
-                preverified_blocks = work.finish();
+                prepared = work.finish();
                 pending = groups.next().map(|next| {
                     let lookahead = if group[0].0 == diff_point {
                         self.prepare_chain_blocks(&next, &stores.utxo_set, diff, &work)
@@ -483,13 +483,15 @@ impl VirtualStateProcessor {
 
                     let mut ctx = UtxoProcessingContext::new(mergeset_data.into(), selected_parent_multiset_hash);
 
-                    self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, pov_daa_score, &preverified_blocks);
-                    let res = self.verify_expected_utxo_state(
-                        &mut ctx,
-                        &selected_parent_utxo_view,
-                        &header,
-                        preverified_blocks.get(&current),
-                    );
+                    if !prepared
+                        .mergesets
+                        .remove(&current)
+                        .is_some_and(|mergeset| mergeset.apply(self, &mut ctx, &selected_parent_utxo_view, pov_daa_score))
+                    {
+                        self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, pov_daa_score, &prepared.blocks);
+                    }
+                    let res =
+                        self.verify_expected_utxo_state(&mut ctx, &selected_parent_utxo_view, &header, prepared.blocks.get(&current));
 
                     match res {
                         Err(rule_error) => {
@@ -501,7 +503,7 @@ impl VirtualStateProcessor {
                             debug!("VIRTUAL PROCESSOR, UTXO validated for {current}");
 
                             // Accumulate the diff
-                            diff.with_diff_in_place(&ctx.mergeset_diff).unwrap();
+                            diff.with_diff_in_place(ctx.mergeset_diff.value().as_ref()).unwrap();
                             // Update the diff point
                             diff_point = current;
                             // Count lane updates from verified chain blocks
@@ -511,6 +513,7 @@ impl VirtualStateProcessor {
                             // Commit UTXO + SMT data for current chain block
                             self.commit_utxo_state(
                                 current,
+                                status == StatusUTXOPendingVerification,
                                 ctx.mergeset_diff,
                                 ctx.multiset_hash,
                                 ctx.mergeset_acceptance_data,
@@ -538,7 +541,8 @@ impl VirtualStateProcessor {
     fn commit_utxo_state(
         &self,
         current: Hash,
-        mergeset_diff: UtxoDiff,
+        was_pending: bool,
+        mergeset_diff: kaspa_database::prelude::PreparedValue<Arc<UtxoDiff>>,
         multiset: MuHash,
         acceptance_data: AcceptanceData,
         pruning_sample_from_pov: Hash,
@@ -546,9 +550,17 @@ impl VirtualStateProcessor {
         blue_score: u64,
     ) {
         let mut batch = WriteBatch::default();
-        self.utxo_diffs_store.insert_batch(&mut batch, current, Arc::new(mergeset_diff)).unwrap();
-        self.utxo_multisets_store.insert_batch(&mut batch, current, multiset).unwrap();
-        self.acceptance_data_store.insert_batch(&mut batch, current, Arc::new(acceptance_data)).unwrap();
+        if was_pending {
+            // These three rows and UTXOValid are published together by the virtual processor.
+            // A pending block has none of the rows, including rows in an older DB layout.
+            self.utxo_diffs_store.set_prepared_batch(&mut batch, current, mergeset_diff).unwrap();
+            self.utxo_multisets_store.set_batch(&mut batch, current, multiset).unwrap();
+            self.acceptance_data_store.set_batch(&mut batch, current, Arc::new(acceptance_data)).unwrap();
+        } else {
+            self.utxo_diffs_store.insert_batch(&mut batch, current, mergeset_diff.into_value()).unwrap();
+            self.utxo_multisets_store.insert_batch(&mut batch, current, multiset).unwrap();
+            self.acceptance_data_store.insert_batch(&mut batch, current, Arc::new(acceptance_data)).unwrap();
+        }
         // Note we call idempotent since this field can be populated during IBD with headers proof
         self.pruning_samples_store.insert_batch(&mut batch, current, pruning_sample_from_pov).idempotent().unwrap();
         // Flush SMT branch/lane/score-index changes (KIP-21) alongside UTXO data
@@ -606,7 +618,7 @@ impl VirtualStateProcessor {
         self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, virtual_daa_window.daa_score, &BlockHashMap::default());
 
         // Update the accumulated diff
-        accumulated_diff.with_diff_in_place(&ctx.mergeset_diff).unwrap();
+        accumulated_diff.with_diff_in_place(ctx.mergeset_diff.value().as_ref()).unwrap();
 
         // Compute the virtual's seq_commit. Its SmtBuild is ephemeral - only chain blocks persist SMT state.
         let seq_commit = SeqCommit(self.compute_seq_commit(&ctx, &virtual_ghostdag_data, virtual_daa_window.daa_score));
@@ -618,7 +630,7 @@ impl VirtualStateProcessor {
             virtual_bits,
             virtual_past_median_time,
             ctx.multiset_hash,
-            ctx.mergeset_diff,
+            Arc::unwrap_or_clone(ctx.mergeset_diff.into_value()),
             seq_commit,
             ctx.mergeset_rewards,
             virtual_daa_window.mergeset_non_daa,
@@ -1015,7 +1027,7 @@ impl VirtualStateProcessor {
     /// In addition to the found sink the function also returns a queue of additional virtual
     /// parent candidates ordered in descending blue work order.
     pub(super) fn sink_search_algorithm(
-        &self,
+        self: &Arc<Self>,
         stores: &VirtualStores,
         diff: &mut UtxoDiff,
         prev_sink: Hash,
@@ -1528,7 +1540,16 @@ impl VirtualStateProcessor {
     /// Note that pruning point-related stores are initialized by `init`
     pub fn process_genesis(self: &Arc<Self>) {
         // Write the UTXO state of genesis
-        self.commit_utxo_state(self.genesis.hash, UtxoDiff::default(), MuHash::new(), AcceptanceData::default(), ZERO_HASH, None, 0);
+        self.commit_utxo_state(
+            self.genesis.hash,
+            false,
+            kaspa_database::prelude::PreparedValue::new(Arc::default()),
+            MuHash::new(),
+            AcceptanceData::default(),
+            ZERO_HASH,
+            None,
+            0,
+        );
 
         // Init the virtual selected chain store
         let mut batch = WriteBatch::default();

@@ -55,6 +55,9 @@ thiserror.workspace = true
 wasm-bindgen.workspace = true
 workflow-wasm.workspace = true
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rayon.workspace = true
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom_03 = { workspace = true, features = ["wasm_js"] }
 
